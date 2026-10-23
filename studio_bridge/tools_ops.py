@@ -13,6 +13,10 @@ unpacked first with gltf-transform (tools_node/decode.mjs): trimesh would read t
               params["floating"] is "keep"; the other choice is written too, as the "alternate" file
   game_prep   cut triangles to a budget and shrink textures, keeping materials and UVs
               (gltf-transform: tools_node/game.mjs), stand the model on the floor
+  web_optimize  make it light for a browser or a phone without changing its look: join parts that share a
+              material, cut only triangles within maxErrorPct of its size, smaller textures (colour maps to
+              WebP), meshopt or Draco geometry, the smaller unless asked (tools_node/web.mjs); the model
+              stays where it was
 """
 
 from __future__ import annotations
@@ -548,9 +552,48 @@ def game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str
     return {"operation": "game_prep", "steps": steps, "before": result["before"], "after": after}
 
 
+def _web_mjs(in_path: Path, out_path: Path, job: dict[str, Any]) -> dict[str, Any]:
+    node = shutil.which("node")
+    if not node or not (TOOLS_NODE / "web.mjs").is_file():
+        raise RuntimeError("no gltf-transform here to optimise the model")
+    done = subprocess.run(
+        [node, str(TOOLS_NODE / "web.mjs"), str(in_path), str(out_path), json.dumps(job)],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"could not optimise the model: {done.stderr.strip()[-300:]}")
+    result = json.loads(done.stdout)
+    if result["after"]["triangles"] == 0:
+        raise ValueError("could not read the model's geometry")
+    return result
+
+
+def web_optimize(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str, Any]:
+    # Like game_prep the work runs in gltf-transform (trimesh would drop the textures); trimesh only
+    # reads both files afterwards, to show in numbers that the look did not change.
+    from concurrent.futures import ThreadPoolExecutor
+
+    job: dict[str, Any] = {
+        "textureSize": int(params.get("textureSize") or 1024),
+        "maxErrorPct": float(params["maxErrorPct"]) if params.get("maxErrorPct") is not None else 0.1,
+        "compression": params.get("compression") if params.get("compression") in ("meshopt", "draco") else "auto",
+    }
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        working = pool.submit(_web_mjs, in_path, out_path, job)
+        reference = _Reference(_shaded(in_path))
+        result = working.result()
+    deviation, _ = reference.compare(out_path, [0.0, 0.0, 0.0])
+    # `compression` in the report is what was used ("auto" picks one).
+    after = {**job, **result["after"], "deviation": deviation}
+    return {"operation": "web_optimize", "steps": result["steps"], "before": result["before"], "after": after}
+
+
 OPERATIONS: dict[str, Callable[[Path, Path, dict[str, Any]], dict[str, Any]]] = {
     "print_prep": print_prep,
     "game_prep": game_prep,
+    "web_optimize": web_optimize,
 }
 
 

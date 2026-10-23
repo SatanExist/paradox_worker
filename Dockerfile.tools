@@ -1,18 +1,18 @@
 # Tools worker — CPU serverless on RunPod, same hookup as TRELLIS.2 / Hi3DGen.
-# Work on finished models (print prep now; LOD, web optimise, Blender jobs next), no GPU, no weights.
+# Work on finished models (print prep, game prep, web optimise; LOD, Blender jobs next), no GPU, no weights.
 # Tags: ghcr.io/satanexist/paradox_worker:tools-sha-<short>
 #
 # Kept small on purpose: trimesh + pymeshlab cover print prep, libigl (its CGAL booleans) + cgal (Alpha Wrap) the
 # solid, scikit-image the voxel fallback; Node + gltf-transform unpack compressed GLBs
-# (Draco / meshopt / quantized) before trimesh reads them and run game prep
-# (game.mjs: simplify + sharp for textures). Blender (headless) goes in its own image.
+# (Draco / meshopt / quantized) before trimesh reads them and run game prep and web optimise
+# (game.mjs, web.mjs: simplify + sharp for textures, meshopt / Draco encoders). Blender (headless) goes in its own image.
 
 # gltf-transform and its decoders are plain JS + wasm: installed here, copied over with the node binary.
 FROM node:20-slim AS tools_node
 WORKDIR /app/tools_node
 COPY tools_node/package.json tools_node/package-lock.json ./
 RUN npm ci --omit=dev
-COPY tools_node/decode.mjs tools_node/game.mjs ./
+COPY tools_node/decode.mjs tools_node/game.mjs tools_node/web.mjs ./
 
 FROM python:3.11-slim
 
