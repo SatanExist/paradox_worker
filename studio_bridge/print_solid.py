@@ -39,6 +39,8 @@ from typing import Any, Callable
 BALL_MM = 3.0  # a chamber is space a ball this size can't reach from outside
 WRAP_ALPHA_MM = 0.5
 WRAP_OFFSET_MM = 0.02  # hugs the surface: the wrap sits 0.02 mm outside it
+HUG_TOL_MM = 0.05  # a wrap edge whose middle strays further than this from the surface it hugs is split
+HUG_REACH_MM = 0.35  # and its new point moved at most this far, onto the surface (no further: a bridged gap)
 BRIDGE_REACH_MM = 1.5  # pieces floating farther than this from the body are left as they are
 CRUMB_MM3 = 1.0
 LOST_MM = 1.0
@@ -472,13 +474,116 @@ def _finish(m, log: Log, shared: dict[str, Any]):
 
 
 def _shell(orig, shared: dict[str, Any], log: Log):
-    """The wrap of the original: built once, used by both wrap and solidify."""
+    """The wrap of the original, hugged onto its creases: built once, used by both wrap and solidify."""
     if "shell" not in shared:
         t = time.time()
-        shared["shell"] = _wrap(orig.vertices, orig.faces, shared["printer"].wrap_alpha_mm)
+        shell = _wrap(orig.vertices, orig.faces, shared["printer"].wrap_alpha_mm)
         log(f"  wrap {time.time() - t:.0f}s")
-        _tick(shared, "wrap", t)
+        t = _tick(shared, "wrap", t)
+        shared["shell"] = _hug(shell, orig, log)
+        _tick(shared, "hug", t)
     return shared["shell"].copy()
+
+
+def _hug(shell, orig, log: Log):
+    """The wrap laid onto the original's creases. Alpha Wrap puts its points on the surface (0.02 mm off) but
+    its triangles, about alpha across, don't follow edges: they cut convex edges and bridge grooves, a fringe
+    of teeth along every crease (tripo_blaster's fins: 15 % of the surface more than 0.05 mm off, up to 0.5).
+    Each edge whose middle strays further than HUG_TOL_MM is split, the new point set where the original's
+    tangent planes at the edge's two ends and middle meet (on the crease: a QEF, as in dual contouring), or
+    onto the middle's plane on a flat; at most HUG_REACH_MM away, so gaps the wrap bridged stay bridged. The
+    side is the one the wrap faces, never the back of a sheet. A point whose move makes the surface cross itself
+    or turns a triangle over goes back to the plain middle (a flat split); if any crossing were left, every
+    point would. One round: a second finds the same edges again and only adds triangles.
+    tripo_blaster: off by more than 0.05 mm 15 % -> 9 % of the surface, the fins clean, +14 % triangles."""
+    import igl
+    import numpy as np
+    import pymeshlab
+    import trimesh
+    from scipy.spatial import cKDTree
+
+    t = time.time()
+    V, F = np.asarray(shell.vertices, np.float64), np.asarray(shell.faces, np.int64)
+    OV, OF = np.asarray(orig.vertices, np.float64), np.asarray(orig.faces, np.int64)
+    ON = np.asarray(orig.face_normals, np.float64)
+
+    def unit_normals(V):
+        n = np.cross(V[F2[:, 1]] - V[F2[:, 0]], V[F2[:, 2]] - V[F2[:, 0]])
+        return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-30), np.linalg.norm(n, axis=1)
+
+    E = np.sort(np.r_[F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]], axis=1)
+    U, inv = np.unique(E, axis=0, return_inverse=True)
+    inv = inv.ravel()
+    F2 = F
+    facing = np.zeros((len(U), 3))
+    np.add.at(facing, inv, np.tile(unit_normals(V)[0], (3, 1)))
+    mid = (V[U[:, 0]] + V[U[:, 1]]) / 2
+    off = np.abs(np.sqrt(igl.point_mesh_squared_distance(mid, OV, OF)[0]) - WRAP_OFFSET_MM)
+    cand = np.flatnonzero(off > HUG_TOL_MM)
+    if not len(cand):
+        return shell
+    k = len(cand)
+    pts = np.r_[V[U[cand, 0]], V[U[cand, 1]], mid[cand]]
+    _, fi, c = igl.point_mesh_squared_distance(pts, OV, OF)
+    n = ON[fi] * np.where((ON[fi] * np.tile(facing[cand], (3, 1))).sum(1) < 0, -1.0, 1.0)[:, None]
+    q = c + WRAP_OFFSET_MM * n
+    A = sum(np.einsum("ij,ik->ijk", n[j * k:(j + 1) * k], n[j * k:(j + 1) * k]) for j in range(3))
+    b = sum(n[j * k:(j + 1) * k] * (n[j * k:(j + 1) * k] * q[j * k:(j + 1) * k]).sum(1, keepdims=True) for j in range(3))
+    ev, evec = np.linalg.eigh(A)
+    keep = ev > 0.05 * ev[:, 2:3]  # directions the planes pin down; along a crease or a flat, the middle stays
+    pr = np.einsum("nik,ni->nk", evec, b - np.einsum("nij,nj->ni", A, mid[cand]))
+    to = mid[cand] + np.einsum("nik,nk->ni", evec, np.where(keep, pr / np.where(keep, ev, 1.0), 0.0))
+    ok = np.linalg.norm(to - mid[cand], axis=1) <= HUG_REACH_MM
+    cand, to = cand[ok], to[ok]
+    if not len(cand):
+        return shell
+    # split: a face by how many of its edges are split (red-green), so the surface stays closed
+    first = len(V)
+    newid = np.full(len(U), -1)
+    newid[cand] = first + np.arange(len(cand))
+    fe = newid[inv].reshape(3, -1).T
+    kk = (fe >= 0).sum(1)
+    out = [F[kk == 0]]
+    for r in range(3):
+        a, b_, c_, m = F[:, r], F[:, (r + 1) % 3], F[:, (r + 2) % 3], fe[:, r]
+        one = (kk == 1) & (m >= 0)
+        out += [np.c_[a, m, c_][one], np.c_[m, b_, c_][one]]
+        two = (kk == 2) & (m < 0)
+        mbc, mca = fe[:, (r + 1) % 3], fe[:, (r + 2) % 3]
+        out += [np.c_[mca, mbc, c_][two], np.c_[a, b_, mbc][two], np.c_[a, mbc, mca][two]]
+    three = kk == 3
+    out += [np.c_[F[:, 0], fe[:, 0], fe[:, 2]][three], np.c_[fe[:, 0], F[:, 1], fe[:, 1]][three],
+            np.c_[fe[:, 2], fe[:, 1], F[:, 2]][three], fe[three]]
+    F2 = np.vstack(out)
+    plain = np.r_[V, mid[cand]]
+    V2 = np.r_[V, to]
+    flat = unit_normals(plain)[0]
+    centres = V2[F2].mean(1)
+    near = np.flatnonzero(cKDTree(to).query(centres, distance_upper_bound=0.7)[0] < np.inf)
+    crossing = np.zeros(len(F2), bool)
+    for _ in range(10):
+        # crossings among the faces near the points that moved (then near those put back), and triangles a move
+        # turned over (faces sharing a point aren't tested for crossing). A sliver of no area reads as crossing
+        # its neighbours: a move that makes one goes back too.
+        sv, sf = _unref(V2, F2[near])
+        ms = pymeshlab.MeshSet()
+        ms.add_mesh(pymeshlab.Mesh(sv, sf.astype(np.int32)))
+        ms.compute_selection_by_self_intersections_per_face()
+        nrm, area = unit_normals(V2)
+        crossing[near] = ms.current_mesh().face_selection_array()
+        bad = (crossing & (area > 1e-9)) | (area <= 1e-9) | ((nrm * flat).sum(1) < 0.3)  # and no slivers made
+        moved = np.unique(F2[bad])
+        moved = moved[(moved >= first) & (np.abs(V2[moved] - plain[moved]).sum(1) > 0)]
+        if not len(moved):
+            break
+        V2[moved] = plain[moved]
+        near = np.flatnonzero(cKDTree(V2[moved]).query(centres, distance_upper_bound=0.7)[0] < np.inf)
+    if len(moved):  # still crossing after ten rounds of putting back: none moves (a crossing with no moved
+        log(f"  hug: {int(bad.sum())} faces still crossing, all left flat")  # point in it is a flat split's
+        V2 = plain  # coplanar neighbours, which pymeshlab reads as crossing)
+    back = int((np.abs(V2[first:] - plain[first:]).sum(1) == 0).sum())
+    log(f"  hug: {len(cand)} edges split, {back} left flat, {time.time() - t:.0f}s")
+    return trimesh.Trimesh(V2, F2, process=False)
 
 
 def _repaired(orig, repaired, shared, log: Log):
