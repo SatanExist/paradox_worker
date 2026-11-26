@@ -31,7 +31,7 @@ RP_PREFIX = "tool:rp:"
 RIG_PREFIX = "tool:rig:"
 LOCAL_PREFIX = "tool:local:"
 
-OPERATIONS = {"print_prep", "game_prep", "auto_rig"}
+OPERATIONS = {"print_prep", "game_prep", "auto_rig", "artist_mesh"}
 GPU_OPERATIONS = {"auto_rig"}  # on the rig worker; the rest on the CPU tools worker
 OUTPUT_KEY = re.compile(r"^tools/[A-Za-z0-9_.:-]{6,120}\.glb$")
 MAX_INPUT_BYTES = 200 * 1024 * 1024

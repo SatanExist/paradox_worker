@@ -1972,10 +1972,21 @@ def auto_rig(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str,
     return report
 
 
+def artist_mesh(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str, Any]:
+    """A clean all-quad mesh of a rigged character for an artist (studio_bridge/artist_mesh.py): watertight solid,
+    part-aware crevice closing, joint rings, QuadWild-BiMDF at an exact quad count. params: quads (target, default
+    6000, 500-50000). Output: the GLB (same mesh, triangulated, to view) + extra file quads.obj (the quads)."""
+    from studio_bridge.artist_mesh import artist_mesh as run
+    # only the public parameter goes through (keys like _keep_dir are for local checks, never from the site)
+    p = {"quads": int(min(50000, max(500, int((params or {}).get("quads", 6000)))))}
+    return run(in_path, out_path, p)
+
+
 OPERATIONS: dict[str, Callable[[Path, Path, dict[str, Any]], dict[str, Any]]] = {
     "print_prep": print_prep,
     "game_prep": game_prep,
     "auto_rig": auto_rig,
+    "artist_mesh": artist_mesh,
 }
 
 

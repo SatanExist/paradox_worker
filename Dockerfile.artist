@@ -1,0 +1,122 @@
+# syntax=docker/dockerfile:1
+# DRAFT, NOT BUILT YET (no Docker on the dev PC; first build goes through CI). Check list at the end of this file.
+#
+# Artist mesh worker: CPU serverless on RunPod for artist_mesh (tools_ops.artist_mesh -> studio_bridge/artist_mesh.py):
+# rigged GLB -> all-quad mesh for artists (OBJ quads + GLB preview).
+# Tags: ghcr.io/satanexist/paradox_worker:artist-sha-<short>
+#
+# Contents:
+# - Blender 4.5 LTS (the same 4.5.15 the chain was checked with on the PC): reads the rig (prep_model.py) and runs
+#   OpenVDB (voxel remesh, SDF closing). Per partner agreement 5 this is meant to become the SHARED Blender image.
+# - QuadWild-BiMDF (cgg-bern, GPL-3.0) built from source at tag v0.0.2, with the non-free parts OFF:
+#   SATSUMA_ENABLE_BLOSSOM5=0 (Blossom V: "not under a free license", research only) and Gurobi off (default OFF).
+#   Licences checked 2026-11-25: quadwild-bimdf / CoMISo / vcglib / xfield_tracer GPL-3, libSatsuma MIT,
+#   LEMON Boost, OpenMesh BSD-3. GPL-3: run on our server; the image is not handed out without its source.
+#   Our own build exits cleanly, so artist_mesh checks its exit code (the Windows-only tolerance in _run is not used).
+# - remesh_guard (tools_artist/remesh_guard): CGAL 6.0.1 isotropic remeshing with a patched remesh_impl.h (GPL-3,
+#   POLYLAB marks) that refuses moves making folds; header-only CGAL + Boost headers, built from pinned release archives.
+# - Python: trimesh / libigl / scikit-image at the tools image versions (the chain was checked with them). The cgal
+#   pip package is no longer needed: cgal_rings3.py calls remesh_guard instead of the Python bindings.
+
+# ---------- QuadWild-BiMDF from source (the upstream CI's Linux build: Release, static, Blossom V off) ----------
+FROM debian:bookworm-slim AS quadwild
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+ENV QUADWILD_SHA=eef4fc390f071c4194196b0bea3b6fc243893adf
+RUN git clone --recursive https://github.com/cgg-bern/quadwild-bimdf.git /src && \
+    git -C /src checkout "$QUADWILD_SHA" && git -C /src submodule update --init --recursive
+# GMM is fetched at configure time (pinned tarball + SHA224 in the upstream CMakeLists)
+RUN cd /src && cmake . -GNinja -B build -DCMAKE_BUILD_TYPE=Release \
+        -DSATSUMA_ENABLE_BLOSSOM5=0 -DQUADRETOPOLOGY_WITH_GUROBI=OFF \
+        -DCMAKE_EXE_LINKER_FLAGS="-static" -DBLA_STATIC=1 && \
+    cmake --build build --target quadwild quad_from_patches && \
+    mkdir -p /opt/quadwild && cp build/Build/bin/quadwild build/Build/bin/quad_from_patches /opt/quadwild/ && \
+    cp -r config /opt/quadwild/config && \
+    strings /opt/quadwild/quad_from_patches | grep -q "built without blossom-V support"
+# (the 0.0.2 Windows release binary carries that message too; that it is compiled in only without Blossom V is
+#  our reading, not checked in libSatsuma's source yet: check at the first build)
+
+# ---------- remesh_guard: CGAL 6.0.1 (header-only, no GMP: Boost.Multiprecision) + Boost 1.86 headers ----------
+FROM debian:bookworm-slim AS remesh_guard
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential curl unzip xz-utils ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+# the same two archives the Windows build used (SHA-256 of the files checked on the PC 2026-11-26)
+RUN curl -fsSL -o /tmp/cgal.zip https://github.com/CGAL/cgal/releases/download/v6.0.1/CGAL-6.0.1-library.zip && \
+    echo "7b0bb231d57261491722b7a0950f8026e17a08ae4a93315495cfb9d91faa31e3  /tmp/cgal.zip" | sha256sum -c - && \
+    curl -fsSL -o /tmp/boost.tar.xz https://github.com/boostorg/boost/releases/download/boost-1.86.0/boost-1.86.0-b2-nodocs.tar.xz && \
+    echo "a4d99d032ab74c9c5e76eddcecc4489134282245fffa7e079c5804b92b45f51d  /tmp/boost.tar.xz" | sha256sum -c - && \
+    mkdir -p /deps && unzip -q /tmp/cgal.zip -d /deps && tar -xJf /tmp/boost.tar.xz -C /deps && rm /tmp/cgal.zip /tmp/boost.tar.xz
+COPY tools_artist/remesh_guard /src/remesh_guard
+# cgal_override first on the include path: the patched remesh_impl.h / remesh.h win over the stock ones
+RUN mkdir -p /opt/remesh_guard && \
+    g++ -O2 -std=c++17 -DNDEBUG -DCGAL_DISABLE_GMP=1 -DCGAL_NO_GMP=1 \
+        -I /src/remesh_guard/cgal_override -I /deps/CGAL-6.0.1/include -I /deps/boost-1.86.0 \
+        /src/remesh_guard/remesh_guard.cpp -o /opt/remesh_guard/remesh_guard && \
+    { /opt/remesh_guard/remesh_guard 2>&1 || true; } | grep -q usage
+
+# ---------- Blender 4.5 LTS, official Linux build ----------
+FROM debian:bookworm-slim AS blender
+RUN apt-get update && apt-get install -y --no-install-recommends curl xz-utils ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+ENV BLENDER_VERSION=4.5.15
+# TODO before the first build: pin the SHA-256 of the tarball here (from a download we check once by hand)
+ARG BLENDER_SHA256=
+RUN curl -fsSL -o /tmp/b.tar.xz "https://download.blender.org/release/Blender4.5/blender-${BLENDER_VERSION}-linux-x64.tar.xz" && \
+    if [ -n "$BLENDER_SHA256" ]; then echo "$BLENDER_SHA256  /tmp/b.tar.xz" | sha256sum -c -; else echo "BLENDER SHA NOT PINNED" && exit 1; fi && \
+    mkdir -p /opt/blender && tar -xJf /tmp/b.tar.xz -C /opt/blender --strip-components=1 && rm /tmp/b.tar.xz
+
+# ---------- worker ----------
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    BLENDER_BIN=/opt/blender/blender \
+    QUADWILD_DIR=/opt/quadwild \
+    REMESH_GUARD=/opt/remesh_guard/remesh_guard
+
+WORKDIR /app
+
+# what headless Blender loads at start (same list as the rig image) + libgomp for libigl / scikit-image
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgl1 libegl1 libglib2.0-0 libgomp1 libx11-6 libxrender1 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 \
+    libsm6 libice6 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --upgrade pip && \
+    pip install runpod requests boto3 "numpy<2.3" "scipy==1.17.1" "trimesh==4.5.3" "libigl==2.6.3" \
+        "scikit-image==0.26.0"
+
+COPY --from=quadwild /opt/quadwild /opt/quadwild
+COPY --from=blender /opt/blender /opt/blender
+COPY --from=remesh_guard /opt/remesh_guard /opt/remesh_guard
+
+COPY studio_bridge/__init__.py studio_bridge/mesh_repair.py studio_bridge/tools_ops.py studio_bridge/r2_public.py studio_bridge/artist_mesh.py /app/studio_bridge/
+COPY tools_artist /app/tools_artist
+# roles.py uses the auto-rig's humanoid rule (tools_rig/rename.py label()) for skeletons without standard names
+COPY tools_rig/rename.py /app/tools_rig/rename.py
+COPY worker_tools.py /app/worker_tools.py
+
+# smoke: the programs start, Blender has OpenVDB, the Python side imports
+RUN /opt/blender/blender -b --python-expr "import openvdb, numpy; print('blender ok', openvdb.__version__ if hasattr(openvdb, '__version__') else '')" && \
+    test -x /opt/quadwild/quadwild && test -x /opt/quadwild/quad_from_patches && \
+    test -f /opt/quadwild/config/main_config/flow_virtual_simple.json && test -f /opt/quadwild/config/satsuma/default.json && \
+    test -x /opt/remesh_guard/remesh_guard && \
+    python -c "import trimesh, igl, skimage.graph; from studio_bridge.tools_ops import OPERATIONS; assert 'artist_mesh' in OPERATIONS; print('artist ok')"
+
+ARG PARADOX_BUILD_SHA=dev
+ENV PARADOX_BUILD_SHA=${PARADOX_BUILD_SHA}
+ENV PARADOX_WORKER_VARIANT=artist
+
+CMD ["python", "-u", "/app/worker_tools.py"]
+
+# Check list for the first build (none of this is done yet):
+# 1. Pin BLENDER_SHA256 (download once, check against blender.org's own .sha256 file, write it here).
+# 2. CI workflow build-artist.yml (copy of build-rig.yml with these paths), push only with the user's OK.
+# 3. In the built image: the 3 checked models (triposr, rodin_skeleton, step1x) -> same quad counts within 0.15 %,
+#    0 open edges, irregular points close to the PC (Linux vs Windows floats may differ: compare numbers + eye,
+#    not bytes), and two runs byte-same on Linux.
+# 4. Peak memory in the container (the PC numbers are in memory notes) -> RunPod CPU size.
+# 5. remesh_guard was only compiled with MSVC so far: g++ may warn or fail on the patched header (fix there, keep
+#    the POLYLAB marks); on Linux check 0 folds on the 9 characters (the counter in remesh.h, env POLYLAB_FOLDS=1).
+# 6. If the static link fails on bookworm, drop -static/-DBLA_STATIC=1 (the README's own build has neither).
