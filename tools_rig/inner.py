@@ -109,7 +109,8 @@ for ax in range(3):
 print("wall faces", len(quads), flush=True)
 if not quads:
     import shutil
-    shutil.copyfile(src, out)
+    if not os.environ.get("CHECK"):   # check only (autorig passes "-" as out): no file, else a copy named "-" lands in the cwd
+        shutil.copyfile(src, out)
     print(json.dumps({"wallFaces": 0, "cube": round(float(h), 5)}))
     sys.exit()
 
