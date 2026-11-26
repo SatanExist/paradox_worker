@@ -46,7 +46,7 @@ def add_lods(in_path: Path, out_path: Path, params: dict[str, Any], report: dict
     purpose_name, purpose = t._purpose(params)
     ok = float(params.get("maxNoticeablePct") or purpose["bakeOkPct"])
     size0, res0 = int(after["textureMaxPx"]), int(purpose["res"])
-    keep = {k: params[k] for k in ("purpose", "regularize", "outline") if k in params}
+    keep = {k: params[k] for k in ("purpose", "regularize") if k in params}
     levels = [{"level": 0, "triangles": after["triangles"], "textureMaxPx": size0}]
     files: list[tuple[Path, list[float]]] = [(out_path, [0.0, 0.0, 0.0])]
     tried: list[dict[str, Any]] = []

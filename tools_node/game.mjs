@@ -33,9 +33,6 @@ const EVEN = { light: ["RegularizeLight"], full: ["Regularize"] }[params.regular
 // Copied into a buffer of its own: a small file's Buffer is a slice of Node's shared pool, and reading
 // its .buffer whole gave 16384 floats of whatever else was in the pool (no point ever matched).
 const keep = params.keepFile ? new Float32Array(new Uint8Array(readFileSync(params.keepFile)).buffer) : null;
-// Points (float32 x,y,z, where their mesh holds them, as keepFile) on the outline the judges' views draw
-// (tools_ops.py, outline: true): their vertices get meshoptimizer's Priority, so the cut moves them least.
-const outline = params.priorityFile ? new Float32Array(new Uint8Array(readFileSync(params.priorityFile)).buffer) : null;
 // Points (float32 x,y,z, model space) no one can see from outside (tools_ops.py): a triangle with all
 // three corners on them is left out before the cut.
 const hidden = params.dropFile ? new Float32Array(new Uint8Array(readFileSync(params.dropFile)).buffer) : null;
@@ -311,25 +308,21 @@ function piecesGone(prims, before) {
  * shape alone the light fell wrong (models looked chrome), with full weights the shape error
  * doubled. How far the surface really moved is measured afterwards (tools_ops.py).
  */
-/** meshoptimizer's per-vertex flags: Lock keeps a vertex where it is; Priority weighs its moving as much as the surface's. */
-const LOCK = 1;
-const PRIORITY = 4;
-
-/** Flag the vertices sitting exactly on `points` (seams split one point into several), keeping other flags. */
-function flagPoints(prims, points, flag) {
+/** Mark the vertices sitting exactly on the points to keep (seams split one point into several). */
+function keepPoints(prims) {
   const wanted = new Set();
-  for (let i = 0; i + 2 < points.length; i += 3) wanted.add(`${points[i]},${points[i + 1]},${points[i + 2]}`);
-  let flagged = 0;
+  for (let i = 0; i + 2 < keep.length; i += 3) wanted.add(`${keep[i]},${keep[i + 1]},${keep[i + 2]}`);
+  let kept = 0;
   for (const p of prims) {
-    p.lock ??= new Uint8Array(p.positions.length / 3);
+    p.lock = new Uint8Array(p.positions.length / 3);
     for (let v = 0; v < p.lock.length; v++) {
       if (wanted.has(`${p.positions[v * 3]},${p.positions[v * 3 + 1]},${p.positions[v * 3 + 2]}`)) {
-        p.lock[v] |= flag;
-        flagged++;
+        p.lock[v] = 1;
+        kept++;
       }
     }
   }
-  return flagged;
+  return kept;
 }
 
 /**
@@ -557,8 +550,7 @@ if (maxError !== null) {
   cutWithin(prims, maxError, modelScale);
   steps.push(`triangles cut within ${maxError * 100}% of the model's size`);
 }
-if (keep) steps.push(`kept ${flagPoints(prims, keep, LOCK)} vertices where a first cut lost detail`);
-if (outline) steps.push(`outline weighed at ${flagPoints(prims, outline, PRIORITY)} vertices`);
+if (keep) steps.push(`kept ${keepPoints(prims)} vertices where a first cut lost detail`);
 let seamsLoosened = false;
 protectSkinCuts(prims);
 if (triangleCount(prims) > targetTris) {
