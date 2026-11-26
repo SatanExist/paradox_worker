@@ -28,7 +28,10 @@ from mathutils import Vector
 argv = sys.argv[sys.argv.index("--") + 1:]
 HIGH, LOW, OUT = argv[:3]
 PARAMS = json.loads(argv[3]) if len(argv) > 3 else {}
-SIZE = int(PARAMS.get("size", 2048))
+# "auto": the size the original's own texture calls for, worked out once the light model has its UVs (below).
+AUTO_SIZE = PARAMS.get("size") == "auto"
+SIZE_CAP = int(PARAMS.get("sizeCap", 4096))
+SIZE = 2048 if AUTO_SIZE else int(PARAMS.get("size", 2048))
 # A model coloured by its materials alone, no textures: only the normal map is baked, the materials stay.
 # Baked into one atlas, BrainStem's 59 flat colours came out 86% of the picture off.
 NORMAL_ONLY = bool(PARAMS.get("normalOnly"))
@@ -189,6 +192,93 @@ bpy.ops.uv.average_islands_scale()
 bpy.ops.uv.pack_islands(rotate=True, rotate_method="CARDINAL", scale=True, margin_method="FRACTION", margin=GAP / BAKE, shape_method="CONCAVE")
 overlapped.append(overlapping())
 bpy.ops.object.mode_set(mode="OBJECT")
+
+
+# Texture size from the original's texture (size "auto"). The bake can't make colour detail the original's texture
+# doesn't hold, and it shouldn't drop what it holds: so the new texture gets as many texels per square metre of surface
+# as the original's has (texel density, as artists set it; here measured, not picked). Original: each triangle's UV
+# area times its material's base colour image, over its surface. New: the same density over the light model's surface,
+# spread over the share of the square its packed islands fill. Rounded up to a power of two (mip-maps and the 4x4
+# compression blocks want one), at most sizeCap. The islands were packed for 2048: their gap is a share of the square
+# (1/2048 at 2048 and over), so only a smaller size packs again, with its own one-texel gap.
+def _image_texels(material):
+    """Texels of the image feeding a material's base colour (0 when none)."""
+    node = next((n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if material and material.use_nodes else None
+    seen = set()
+    todo = [l.from_node for l in node.inputs["Base Color"].links] if node else []
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        if n.type == "TEX_IMAGE" and n.image and n.image.size[0]:
+            return float(n.image.size[0] * n.image.size[1])
+        todo += [l.from_node for i in n.inputs for l in i.links]
+    return 0.0
+
+
+def _surface(objs):
+    """(world surface area, texels the UVs cover by each face's base colour image, triangles) of objs."""
+    area = texels = 0.0
+    tris = 0
+    for o in objs:
+        m = o.data
+        m.calc_loop_triangles()
+        n = len(m.loop_triangles)
+        if not n:
+            continue
+        vi = np.empty(n * 3, dtype=np.int64)
+        m.loop_triangles.foreach_get("vertices", vi)
+        li = np.empty(n * 3, dtype=np.int64)
+        m.loop_triangles.foreach_get("loops", li)
+        mi = np.empty(n, dtype=np.int64)
+        m.loop_triangles.foreach_get("material_index", mi)
+        co = np.empty(len(m.vertices) * 3)
+        m.vertices.foreach_get("co", co)
+        p = (co.reshape(-1, 3) @ np.array(o.matrix_world)[:3, :3].T)[vi].reshape(-1, 3, 3)
+        area += float(np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1).sum()) / 2
+        tris += n
+        if m.uv_layers.active and m.materials:
+            uv = np.empty(len(m.loops) * 2)
+            m.uv_layers.active.data.foreach_get("uv", uv)
+            t = uv.reshape(-1, 2)[li].reshape(-1, 3, 2)
+            e1, e2 = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+            px = np.array([_image_texels(mat) for mat in m.materials])
+            texels += float((np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]) / 2 * px[mi.clip(0, len(px) - 1)]).sum())
+    return area, texels, tris
+
+
+size_pick = None
+if AUTO_SIZE:
+    high_area, high_texels, high_tris = _surface(high)
+    low_area, _, _ = _surface(low)
+    fill = 0.0
+    for o in low:
+        uv = np.empty(len(o.data.loops) * 2)
+        o.data.uv_layers.active.data.foreach_get("uv", uv)
+        o.data.calc_loop_triangles()
+        li = np.empty(len(o.data.loop_triangles) * 3, dtype=np.int64)
+        o.data.loop_triangles.foreach_get("loops", li)
+        t = uv.reshape(-1, 2)[li].reshape(-1, 3, 2)
+        e1, e2 = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+        fill += float(np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]).sum()) / 2
+    if high_texels > 0 and high_area > 0 and low_area > 0 and fill > 0:
+        density = high_texels / high_area  # texels per square unit
+        need = math.sqrt(density * low_area / fill)
+        SIZE = int(min(SIZE_CAP, max(4, 2 ** math.ceil(math.log2(need)))))
+        size_pick = {"needPx": round(need), "size": SIZE, "fill": round(fill, 4),
+                     "originalTexelsPerUnit": round(math.sqrt(density), 2),
+                     "triangleDensityPerUnit": round(math.sqrt(high_tris / high_area), 2)}
+    BAKE = SIZE * SUPER
+    GAP = max(1, BAKE // 2048)
+    MARGIN = 64 if PARAMS.get("fill") else max(2, BAKE // 256)
+    bake.margin = MARGIN
+    if BAKE < 2048:
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.select_all(action="SELECT")
+        bpy.ops.uv.pack_islands(rotate=True, rotate_method="CARDINAL", scale=True, margin_method="FRACTION", margin=GAP / BAKE, shape_method="CONCAVE")
+        bpy.ops.object.mode_set(mode="OBJECT")
 # Each corner's normal leans towards its bigger faces, so long thin triangles don't bend the shading of the big ones
 # beside them, which the normal map then has to undo. Light and look level or closer on nearly all (statue look 4.14 ->
 # 3.92, pistol 1.09 -> 1.08), files up to 1.5% lighter, no extra time (2026-11-05). A mesh with shape keys can't apply
@@ -491,9 +581,9 @@ def rgba(img):
     return a.reshape(img.size[1], img.size[0], 4)
 
 
-def covered(size):
+def covered(size, shrink=True):
     """Texels whose centre lies on the light model's new UVs (rows from the bottom, as Blender keeps pixels), one
-    texel in from the islands' edges."""
+    texel in from the islands' edges (with shrink; without, every texel whose centre is on them)."""
     cov = np.zeros((size, size), dtype=bool)
     for o in low:
         uv = np.empty(len(o.data.loops) * 2, dtype=np.float64)
@@ -505,6 +595,8 @@ def covered(size):
             e = [(tri[(i + 1) % 3, 0] - tri[i, 0]) * (ys - tri[i, 1]) - (tri[(i + 1) % 3, 1] - tri[i, 1]) * (xs - tri[i, 0]) for i in range(3)]
             inside = ((e[0] >= 0) & (e[1] >= 0) & (e[2] >= 0)) | ((e[0] <= 0) & (e[1] <= 0) & (e[2] <= 0))
             cov[ys[inside], xs[inside]] = True
+    if not shrink:
+        return cov
     inner = cov.copy()
     inner[1:] &= cov[:-1]; inner[:-1] &= cov[1:]; inner[:, 1:] &= cov[:, :-1]; inner[:, :-1] &= cov[:, 1:]
     return inner
@@ -655,6 +747,39 @@ if TILT:
     a[:, :3] = (v + 1) / 2
     img.pixels.foreach_set(a.ravel())
 
+# The bumps finer than a texel go into roughness. The normal map is baked NORMAL_SUPER times bigger and shrunk: the
+# NORMAL_SUPER^2 normals under each final texel average to a shorter vector, and that spread of directions is lost.
+# A surface whose small facets face many ways reflects a blurred highlight, so the lost spread is the roughness the
+# texel lacks (Toksvig 2004); without it a bumpy glossy part sparkles and sharpens where the bumps should dull it.
+# As the spread a von Mises-Fisher lobe fitted to the mean normal's length r (Han et al. 2007: kappa =
+# (3r - r^3) / (1 - r^2)), added to the material's lobe: alpha^2 + 2 / kappa, alpha the Beckmann/GGX width
+# (MJP's SpecularAA, GenerateMaps.hlsl, for The Order: 1886). glTF's roughness is sqrt(alpha), so roughness^4 +
+# 2 / kappa, kept within glTF's range (alpha 1, roughness 1). Godot's importer caps the added part at 0.4^2 for its
+# mip-maps; the source has no cap and none is taken here. The 8-bit normal map rounds each component to steps of
+# 2/255: that alone spreads equal normals apart (per axis Delta^2 / 12, so 2 / kappa = (1 - 1/N) Delta^2 / 6 on
+# average for N normals), which would dull every flat glossy part by up to 0.05; that much is taken off first.
+# Godot's own roughness mip-maps start from this level and add the spread of the final texels: nothing counted twice.
+SPREAD = bool(PARAMS.get("spread", True))
+spread = None
+if SPREAD and not NORMAL_ONLY and NORMAL_SUPER > 1:
+    t = time.time()
+    s = NORMAL_SUPER
+    v = rgba(maps["normal"])[..., :3].astype(np.float64) * 2 - 1
+    v /= np.linalg.norm(v, axis=-1, keepdims=True).clip(1e-12)
+    r = np.linalg.norm(v.reshape(BAKE, s, BAKE, s, 3).mean(axis=(1, 3)), axis=-1).clip(0, 1)
+    rounding = (1 - 1 / (s * s)) * (2 / 255) ** 2 / 6
+    on = covered(BAKE, shrink=False) & (r < 1)
+    rr = r[on]
+    add = np.maximum(2 * (1 - rr * rr) / np.maximum(3 * rr - rr ** 3, 1e-12) - rounding, 0)
+    mr = rgba(maps["metallicRoughness"])
+    g = mr[..., 1][on].astype(np.float64)
+    new = np.minimum(g ** 4 + add, 1.0) ** 0.25
+    mr[..., 1][on] = new
+    maps["metallicRoughness"].pixels.foreach_set(mr.ravel())
+    moved = new - g
+    spread = {"texels": int((moved > 0.5 / 255).sum()), "meanRise": round(float(moved.mean()), 5) if moved.size else 0.0,
+              "seconds": round(time.time() - t, 1)}
+
 # Height (parallax) for game engines: how far the heavy surface stands out from the light one, along the light one's
 # normal, as bakers measure it (xNormal, Substance's "height from mesh"). Blender bakes no height from another object,
 # so it is put together from what it bakes: where the rays that drew the normal map met the heavy surface (POSITION,
@@ -780,6 +905,127 @@ if HEIGHT:
     timings["height"] = round(time.time() - t, 1)
 
 
+# Occlusion for an engine (the Godot package; glTF has a slot for occlusion but none for bent normals, and its occlusion
+# darkens indirect light only): how much of the sky each point of the original sees, and from where on average, so the
+# engine dims ambient light and reflections in its creases (specular occlusion: Activision, "Practical Real-Time
+# Strategies for Accurate Indirect Occlusion", 2016; Godot does it from these two maps, a cone around the bent normal).
+# Blender bakes no bent normal, so both come from Cycles lighting the original by a sky alone: white (cosine-weighted
+# visibility, Blender's diffuse light without the colour: the AO), and coloured by direction, 0.5 + 0.5 * d. A point
+# gathers sum(visible d * cos) over the sky; less half the white one, doubled, that is the bent normal unnormalised (the
+# cosine distribution Godot's docs ask for). Direct light only (no bounces), the light model hidden from the rays (it
+# lies on the original), every part of the original white and matt for these two passes (a metal reflects no diffuse
+# light and would read black). The sky is unlimited (the model alone, how much of the sky a point sees), not the
+# 10 % reach of the AO trial (2026-11-22). Same seed and samples, the same maps. Only with "occlusion".
+OCCLUSION = bool(PARAMS.get("occlusion"))
+occlusion = None
+if OCCLUSION:
+    t = time.time()
+    OCC_SIZE = int(PARAMS.get("occlusionSize", max(256, SIZE // 2)))  # both are smooth over a hemisphere: half size
+    OCC_SAMPLES = int(PARAMS.get("occlusionSamples", 64))
+
+    def occ_image(name):
+        img = bpy.data.images.new(name, OCC_SIZE, OCC_SIZE, alpha=True, float_buffer=True)
+        img.colorspace_settings.name = "Non-Color"
+        return img
+
+    white = bpy.data.materials.new("occlusion_white")
+    white.use_nodes = True
+    bsdf = principled(white)
+    bsdf.inputs["Base Color"].default_value = (1, 1, 1, 1)
+    bsdf.inputs["Metallic"].default_value = 0.0
+    bsdf.inputs["Roughness"].default_value = 1.0
+    for o in high:
+        if not o.material_slots:
+            o.data.materials.append(None)
+    was_slots = [(s, s.link, s.material) for o in high for s in o.material_slots]
+    for s, _, _ in was_slots:
+        s.link = "OBJECT"
+        s.material = white
+    was_seen = [(o, o.visible_diffuse, o.visible_glossy, o.visible_shadow, o.visible_transmission) for o in low]
+    for o in low:
+        o.visible_diffuse = o.visible_glossy = o.visible_shadow = o.visible_transmission = False
+    was_world = scene.world
+    sky = bpy.data.worlds.new("occlusion_sky")
+    sky.use_nodes = True
+    sky_nodes = sky.node_tree.nodes
+    background = next(n for n in sky_nodes if n.type == "BACKGROUND")
+    background.inputs["Strength"].default_value = 1.0
+    scene.world = sky
+    was_bounces = scene.cycles.max_bounces
+    scene.cycles.max_bounces = 0
+    scene.cycles.samples = OCC_SAMPLES
+    lit_white, lit_dir, normal_high = occ_image("occlusion_white"), occ_image("occlusion_direction"), occ_image("occlusion_normal")
+    try:
+        background.inputs["Color"].default_value = (1, 1, 1, 1)
+        run("DIFFUSE", lit_white, pass_filter={"DIRECT"})
+        coords = sky_nodes.new("ShaderNodeTexCoord")  # in a world: the ray's direction (world space, Blender's Z up)
+        half = sky_nodes.new("ShaderNodeVectorMath")
+        half.operation = "MULTIPLY_ADD"
+        half.inputs[1].default_value = (0.5, 0.5, 0.5)
+        half.inputs[2].default_value = (0.5, 0.5, 0.5)
+        sky.node_tree.links.new(coords.outputs["Generated"], half.inputs[0])
+        sky.node_tree.links.new(half.outputs["Vector"], background.inputs["Color"])
+        run("DIFFUSE", lit_dir, pass_filter={"DIRECT"})
+        # the original's own normal: where no sky is seen, and to check the direction pass by (openSkyAgree)
+        scene.cycles.samples = NORMAL_SAMPLES
+        run("NORMAL", normal_high, normal_space="OBJECT")
+    finally:
+        scene.cycles.samples = SAMPLES
+        scene.cycles.max_bounces = was_bounces
+        scene.world = was_world
+        bpy.data.worlds.remove(sky)
+        for o, d, g, sh, tr in was_seen:
+            o.visible_diffuse, o.visible_glossy, o.visible_shadow, o.visible_transmission = d, g, sh, tr
+        for s, link, m in was_slots:
+            s.material = m
+            s.link = link
+        bpy.data.materials.remove(white)
+    W, D, NH = rgba(lit_white), rgba(lit_dir), rgba(normal_high)
+    ao = W[..., 0].clip(0, 1)
+    bent_world = 2 * D[..., :3] - W[..., :3]
+    # Into the light model's object space (the normal bake's, which to_tangent takes): per texel, its triangle's part.
+    where = occ_image("occlusion_where")
+    run_self(where, 0)
+    wh = rgba(where)
+    triangle = np.rint(wh[..., 2]).astype(np.int64)
+    owner = np.full(triangle.shape, -1)
+    first = 1
+    for k, o in enumerate(low):
+        n = len(o.data.polygons)
+        owner[(triangle >= first) & (triangle < first + n)] = k
+        first += n
+    bent = np.zeros_like(bent_world)
+    for k, o in enumerate(low):
+        at = owner == k
+        bent[at] = bent_world[at] @ np.array(o.matrix_world)[:3, :3]  # M^T d: a normal goes back by the transpose
+    length = np.linalg.norm(bent, axis=-1)
+    met = (W[..., 3] > 0.5) & (length > 1e-6)
+    # Where no sky is seen there is no direction: the original's own normal stands in, as bakers leave it.
+    nh = NH[..., :3] * 2 - 1
+    bent = np.where(met[..., None], bent / np.maximum(length, 1e-12)[..., None], nh)
+    on = covered(OCC_SIZE)
+    inside = on & met & (ao > 0.95)
+    agree = float((bent[inside] * nh[inside]).sum(-1).mean()) if inside.any() else 1.0  # open sky: bent = normal
+    object_space = np.concatenate([bent * 0.5 + 0.5, (W[..., 3:4] > 0.5).astype(np.float32)], -1).astype(np.float32)
+    turned, edged = occ_image("occlusion_tangent"), occ_image("occlusion_edged")
+    turned.pixels.foreach_set(to_tangent(object_space, wh).ravel())
+    run_self(edged, MARGIN * OCC_SIZE // BAKE, show=turned)
+    got = rgba(edged)
+    got[(got[..., :3] == 0).all(-1)] = (0.5, 0.5, 1.0, 1.0)  # past the margin: straight up, as a flat normal map
+    got[..., 3] = 1.0
+    bent_img = image("bent", False, OCC_SIZE)
+    bent_img.pixels.foreach_set(got.ravel())
+    grey = W.copy()  # with the bake's own margin around the islands
+    grey[..., :3] = grey[..., :1].clip(0, 1)
+    grey[..., 3] = 1.0
+    ao_img = image("occlusion", False, OCC_SIZE)
+    ao_img.pixels.foreach_set(grey.ravel())
+    occlusion = {"size": OCC_SIZE, "samples": OCC_SAMPLES, "meanAo": round(float(ao[on].mean()), 4) if on.any() else 1.0,
+                 "openSkyAgree": round(agree, 4), "images": (ao_img, bent_img)}
+    for img in (lit_white, lit_dir, normal_high, where, turned, edged):
+        bpy.data.images.remove(img)
+    timings["occlusion"] = round(time.time() - t, 1)
+
 def png16(path, grey):
     """A 16-bit grey PNG of grey (0..1, rows from the bottom as Blender keeps them): written here, so no colour
     management touches the values."""
@@ -812,6 +1058,11 @@ for name in ("normal",) if NORMAL_ONLY else ("baseColor", "metallicRoughness", "
     img.save()
 if height:
     png16(os.path.join(OUT, "height.png"), rgba(height.pop("image"))[..., 0])
+if occlusion:
+    for name, img in zip(("occlusion", "bent"), occlusion.pop("images")):
+        img.filepath_raw = os.path.join(OUT, name + ".png")
+        img.file_format = "PNG"
+        img.save()
 meshes = []
 corners = []
 for o in low:
@@ -832,4 +1083,4 @@ for o in low:
 np.vstack(corners).tofile(os.path.join(OUT, "corners.f32"))
 with open(os.path.join(OUT, "corners.json"), "w") as fh:
     json.dump(meshes, fh)
-print(json.dumps({"bake": {"size": SIZE, "normalOnly": NORMAL_ONLY, "supersample": SUPER, "samples": SAMPLES, "reachPct": REACH * 100, "overlappedFaces": overlapped, "missedTexels": [missed_first, missed_left], "steepPct": round(100 * float(steep.mean()), 3) if steep.size else 0.0, "seconds": round(time.time() - t0, 1), "passes": timings, **({"height": height} if height else {})}}))
+print(json.dumps({"bake": {"size": SIZE, "normalOnly": NORMAL_ONLY, "supersample": SUPER, "samples": SAMPLES, "reachPct": REACH * 100, "overlappedFaces": overlapped, "missedTexels": [missed_first, missed_left], "steepPct": round(100 * float(steep.mean()), 3) if steep.size else 0.0, "seconds": round(time.time() - t0, 1), "passes": timings, **({"height": height} if height else {}), **({"spread": spread} if spread else {}), **({"occlusion": occlusion} if occlusion else {}), **({"sizePick": size_pick} if size_pick else {})}}))

@@ -182,11 +182,14 @@ func apply() -> void:
 	center_of_mass = mass_centre * size
 """
 
-PARALLAX_GD = '''@tool
+SURFACE_GD = '''@tool
 extends Node
-## PolyLab height map: parallax on LOD0, so grooves, vents and seams the light model has no triangles for look deep
-## up close. The height map (white: the model's surface, black: the deepest groove) was baked from the original, and
-## Depth Scale is that depth as Godot's height scale wants it. Far levels are too small on screen for it to show.
+## PolyLab maps for LOD0, baked from the original, that glTF has no place for (far levels are too small on screen for them):
+## - height map: parallax, so grooves, vents and seams the light model has no triangles for look deep up close. White
+##   is the model's surface, black the deepest groove; Depth Scale is that depth as Godot's height scale wants it.
+## - occlusion and bent normal maps: how much of the sky each point of the original sees, and from where on average.
+##   Godot dims ambient light and reflections in creases with them (specular occlusion, a cone around the bent normal),
+##   so metal in a groove stops mirroring the sky. Direct Light also dims sun and lamps there (Godot's AO Light Affect).
 
 @export var height_map: Texture2D:
 	set(v):
@@ -196,6 +199,19 @@ extends Node
 @export var depth_scale := 1.0:
 	set(v):
 		depth_scale = v
+		apply()
+@export var occlusion_map: Texture2D:
+	set(v):
+		occlusion_map = v
+		apply()
+@export var bent_normal_map: Texture2D:
+	set(v):
+		bent_normal_map = v
+		apply()
+## How much the occlusion dims light from the sun and lamps too (0: ambient light and reflections only, as glTF's).
+@export_range(0.0, 1.0) var direct_light := 0.0:
+	set(v):
+		direct_light = v
 		apply()
 @export var enabled := true:
 	set(v):
@@ -215,14 +231,23 @@ func apply() -> void:
 			var base := m.mesh.surface_get_material(s) as BaseMaterial3D
 			if base == null:
 				continue
-			if not enabled or height_map == null:
+			if not enabled or (height_map == null and occlusion_map == null):
 				m.set_surface_override_material(s, null)
 				continue
 			var mat: BaseMaterial3D = base.duplicate()
-			mat.heightmap_enabled = true
-			mat.heightmap_texture = height_map
-			mat.heightmap_scale = depth_scale
-			mat.heightmap_deep_parallax = true
+			if height_map != null:
+				mat.heightmap_enabled = true
+				mat.heightmap_texture = height_map
+				mat.heightmap_scale = depth_scale
+				mat.heightmap_deep_parallax = true
+			if occlusion_map != null:
+				mat.ao_enabled = true
+				mat.ao_texture = occlusion_map
+				mat.ao_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_RED
+				mat.ao_light_affect = direct_light
+				if bent_normal_map != null:
+					mat.bent_normal_enabled = true
+					mat.bent_normal_texture = bent_normal_map
 			m.set_surface_override_material(s, mat)
 
 
@@ -240,14 +265,21 @@ func _lod0(n: Node, inside: bool, out: Array) -> Array:
 '''
 
 # Godot compresses a texture a 3D material uses (VRAM, 4x4 blocks): on a height map the steps would show as parallax
-# terraces. Kept lossless, with mipmaps.
+# terraces, on a bent normal map as facets in the reflections. Kept lossless, with mipmaps (the occlusion map too: small).
 HEIGHT_IMPORT = ('[remap]\n\nimporter="texture"\ntype="CompressedTexture2D"\n\n[params]\n\n'
                  'compress/mode=0\ndetect_3d/compress_to=0\nmipmaps/generate=true\n')
 
-PARALLAX_NODE = ('\n[node name="parallax" type="Node" parent="."]\nscript = ExtResource("4_par")\n'
-                 'height_map = ExtResource("5_height")\ndepth_scale = {scale:g}\n')
-PARALLAX_RES = ('[ext_resource type="Script" path="parallax.gd" id="4_par"]\n'
-                '[ext_resource type="Texture2D" path="height.png" id="5_height"]\n')
+SURFACE_RES_SCRIPT = '[ext_resource type="Script" path="surface.gd" id="4_par"]\n'
+SURFACE_RES_HEIGHT = '[ext_resource type="Texture2D" path="height.png" id="5_height"]\n'
+SURFACE_RES_OCCLUSION = ('[ext_resource type="Texture2D" path="occlusion.png" id="5_occ"]\n'
+                         '[ext_resource type="Texture2D" path="bent.png" id="5_bent"]\n')
+
+
+def _surface_node(depth: float | None, occlusion: bool) -> str:
+    """The "surface" node (surface.gd) with the maps it has."""
+    return ('\n[node name="surface" type="Node" parent="."]\nscript = ExtResource("4_par")\n'
+            + (f'height_map = ExtResource("5_height")\ndepth_scale = {depth:g}\n' if depth is not None else "")
+            + ('occlusion_map = ExtResource("5_occ")\nbent_normal_map = ExtResource("5_bent")\n' if occlusion else ""))
 
 IMPOSTOR_GDSHADER = '''// PolyLab impostor (octahedral): a quad that faces the camera and shows the model from the atlas pictures.
 // Three nearest pictures are blended (a triangle of the grid), each one looked up where the view ray meets
@@ -548,28 +580,30 @@ LOD_PROPS = 'script = ExtResource("1_lod")\nlod_screen_px = PackedFloat32Array({
 
 
 def _scene(px: list[float], pieces: list | None, moving: bool = False, depth: float | None = None,
-           impostor: dict | None = None, level: int = 0) -> str:
+           impostor: dict | None = None, level: int = 0, occlusion: bool = False) -> str:
     """model.tscn; with collision pieces, a StaticBody3D "collision" holding one convex shape per piece. moving: the
     root is a RigidBody3D instead (moving_body.gd, with Size), the pieces right under it and the LOD switch on
-    "levels", so the model falls and can be pushed. depth: with a height map, a "parallax" node (parallax.gd) with
-    this Height Scale. impostor (after.impostor): a square "impostor_LOD<level>" after the last level, which the LOD
+    "levels", so the model falls and can be pushed. depth: with a height map, a "surface" node (surface.gd) with
+    this Height Scale; occlusion: the same node with occlusion.png and bent.png. impostor (after.impostor): a square "impostor_LOD<level>" after the last level, which the LOD
     switch shows from px's last size down (px has its size already)."""
     scene = _scene_body(px, pieces, moving)
-    if depth is None and impostor is None:
+    surface = depth is not None or occlusion
+    if not surface and impostor is None:
         return scene
     head, _, rest = scene.partition("\n")
     steps = int(head.split("load_steps=")[1].split()[0])
-    more = (2 if depth is not None else 0) + (7 if impostor else 0)
+    more = (1 if surface else 0) + (1 if depth is not None else 0) + (2 if occlusion else 0) + (7 if impostor else 0)
     head = head.replace(f"load_steps={steps}", f"load_steps={steps + more}")
     at = rest.index("[ext_resource type=\"PackedScene\"")
-    rest = rest[:at] + (PARALLAX_RES if depth is not None else "") + (IMPOSTOR_RES if impostor else "") + rest[at:]
+    rest = (rest[:at] + (SURFACE_RES_SCRIPT if surface else "") + (SURFACE_RES_HEIGHT if depth is not None else "")
+            + (SURFACE_RES_OCCLUSION if occlusion else "") + (IMPOSTOR_RES if impostor else "") + rest[at:])
     if impostor:
         r, c = impostor["radius"], np.asarray(impostor["centre"], float)
         at = rest.index("\n[node ")
         rest = rest[:at] + IMPOSTOR_SUB.format(frames=impostor["frames"], bins=impostor["normalBins"], radius=r, centre=_vec(c)) + rest[at:]
         rest += IMPOSTOR_NODE.format(level=level, parent="levels" if 'type="RigidBody3D"' in rest else ".",
                                      corner=_vec(c - 1.5 * r), side=float(f"{3 * r:.6g}"))
-    return head + "\n" + rest + (PARALLAX_NODE.format(scale=depth) if depth is not None else "")
+    return head + "\n" + rest + (_surface_node(depth, occlusion) if surface else "")
 
 
 def _scene_body(px: list[float], pieces: list | None, moving: bool = False) -> str:
@@ -638,9 +672,12 @@ README_MOVING = '''  4. Physics: the scene's root is a RigidBody3D with {count} 
      rolls and can be pushed. Its weight is Godot's default 1 kg: set Mass on the root to what the prop weighs.
      The centre of mass is worked out from the pieces.
 '''
-README_PARALLAX = ('  parallax.gd    parallax on LOD0 from height.png, so grooves look deep up close (Height Scale\n'
-                   '                 measured from the original; set Enabled off on the "parallax" node to drop it)\n'
-                   '  height.png     the height map: white the surface, black the deepest groove (16-bit)\n')
+README_SURFACE = '  surface.gd     LOD0\'s maps from the original that glTF has no place for (Enabled off on the "surface" node drops them)\n'
+README_PARALLAX = ('  height.png     parallax on LOD0, so grooves look deep up close: white the surface, black the deepest groove\n'
+                   '                 (16-bit; Depth Scale on the "surface" node is measured from the original)\n')
+README_OCCLUSION = ('  occlusion.png  how much of the sky each point of the original sees, and bent.png from where on average:\n'
+                    '  bent.png       Godot dims ambient light and reflections in creases with them (Direct Light on the\n'
+                    '                 "surface" node dims the sun and lamps there too)\n')
 README_TEXTURES = ('  {files}  Godot\'s import settings for the model\'s colour and roughness\n'
                    '                 textures (Godot writes them out of model.glb): "High Quality" (BC7), as the default\n'
                    '                 (DXT1) darkens grainy textures; for half their memory untick High Quality in the\n'
@@ -839,10 +876,12 @@ def add_godot(report: dict[str, Any], lods_asked: bool = True, pieces: list | No
     """Adds extraFiles["godot.zip"] and after.godot when the job made LOD levels; otherwise a step says why not.
     pieces: the collision pieces (game_collision), already where the model is. moving: a prop that falls and can be
     pushed (the root a RigidBody3D); it needs the pieces. A height map (extraFiles["height.png"], after.height) goes in
-    with parallax.gd, which turns parallax on for LOD0. Never fails the job."""
+    with surface.gd, which turns parallax on for LOD0; occlusion.png and bent.png (after.occlusion) with it too. Never fails the job."""
     after, steps = report["after"], report["steps"]
     extra = report.get("extraFiles") or {}
     height = extra.get("height.png")
+    occ_files = (extra.get("occlusion.png"), extra.get("bent.png"))
+    occlusion = all(occ_files)
     imp_files = [extra.get(f"impostor_{k}.png") for k in IMPOSTOR_FILES]
     impostor = after.get("impostor") if all(imp_files) and "normalBins" in (after.get("impostor") or {}) else None
     depth = (after.get("height") or {}).get("godotScale") if height else None
@@ -889,7 +928,9 @@ def add_godot(report: dict[str, Any], lods_asked: bool = True, pieces: list | No
                                    + ("  moving_body.gd the moving body, with Size\n" if body else "")
                                    + ("  model.glb.import  Godot's import settings: the humanoid Bone Map\n" if humanoid else "")
                                    + ("  cape_springs.gd  swings the cape's bones (spring bones)\n" if cape else "")
+                                   + (README_SURFACE if depth is not None or occlusion else "")
                                    + (README_PARALLAX if depth is not None else "")
+                                   + (README_OCCLUSION if occlusion else "")
                                    + (README_IMPOSTOR.format(level=len(levels), px=imp_px) if impostor else ""),
                                    fov_node='"levels" node' if body else "scene's root node",
                                    scaling=SCALING_MOVING if body else SCALING)
@@ -904,17 +945,22 @@ def add_godot(report: dict[str, Any], lods_asked: bool = True, pieces: list | No
             z.writestr(_entry("model.glb"), glb, zipfile.ZIP_STORED)  # textures inside are already packed
             for f in textures:
                 z.writestr(_entry(f + ".import"), MODEL_TEXTURE_IMPORT, zipfile.ZIP_DEFLATED)
+            if depth is not None or occlusion:
+                z.writestr(_entry("surface.gd"), SURFACE_GD, zipfile.ZIP_DEFLATED)
             if depth is not None:
-                z.writestr(_entry("parallax.gd"), PARALLAX_GD, zipfile.ZIP_DEFLATED)
                 z.writestr(_entry("height.png"), Path(height).read_bytes(), zipfile.ZIP_STORED)  # PNG: packed already
                 z.writestr(_entry("height.png.import"), HEIGHT_IMPORT, zipfile.ZIP_DEFLATED)
+            if occlusion:
+                for k, f in zip(("occlusion", "bent"), occ_files):
+                    z.writestr(_entry(f"{k}.png"), Path(f).read_bytes(), zipfile.ZIP_STORED)
+                    z.writestr(_entry(f"{k}.png.import"), HEIGHT_IMPORT, zipfile.ZIP_DEFLATED)
             if impostor:
                 z.writestr(_entry("impostor.gdshader"), IMPOSTOR_GDSHADER, zipfile.ZIP_DEFLATED)
                 for k, f in zip(IMPOSTOR_FILES, imp_files):
                     z.writestr(_entry(f"impostor_{k}.png"), Path(f).read_bytes(), zipfile.ZIP_STORED)
                     z.writestr(_entry(f"impostor_{k}.png.import"), IMPOSTOR_IMPORT[k].format(bins=impostor["normalBins"]),
                                zipfile.ZIP_DEFLATED)
-            scene = _scene(switch_px, pieces, moving, depth, impostor, len(levels))
+            scene = _scene(switch_px, pieces, moving, depth, impostor, len(levels), occlusion)
             z.writestr(_entry("model.tscn"), _with_springs(scene, cape) if cape else scene, zipfile.ZIP_DEFLATED)
     except Exception as exc:  # a full disk or the like: the job's other files are still good
         packed.unlink(missing_ok=True)
@@ -937,7 +983,8 @@ def add_godot(report: dict[str, Any], lods_asked: bool = True, pieces: list | No
                  + (f", with {len(pieces)} collision pieces" if pieces else "")
                  + ("; its skeleton is mapped to Godot's humanoid profile for ready-made animations" if humanoid else "")
                  + (f"; the cape's {len(cape[0]) // 2} bone chains swing by themselves (cape_springs.gd)" if cape else "")
-                 + ("; LOD0 has parallax from the height map (parallax.gd)" if depth is not None else "")
+                 + ("; LOD0 has parallax from the height map (surface.gd)" if depth is not None else "")
+                 + ("; LOD0 dims reflections and ambient light in creases (occlusion and bent normal maps, surface.gd)" if occlusion else "")
                  + (f"; under {imp_px:g} px across the impostor stands in (2 triangles)" if impostor else "")
                  + (" (a RigidBody3D: it falls and can be pushed)" if moving and pieces else "")
                  + ("; not a moving body: that needs the collision pieces (collision: true)" if moving and not pieces else ""))

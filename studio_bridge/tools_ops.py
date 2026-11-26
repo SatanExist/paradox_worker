@@ -857,6 +857,42 @@ def _keep_file(original, kept) -> bytes:
     return np.asarray(at[kept], dtype=np.float32).tobytes()
 
 
+def _outline(in_path: Path, original=None) -> str:
+    """The vertices on the outline the judges see (game_look's six views at its size), written as `_keep_file` writes
+    them, for game.mjs to give meshoptimizer's Priority (outline: true): the cut then weighs moving them as it weighs
+    the surface, and the outline, what the eye reads a shape by first, holds longest. Image-driven, as Lindstrom &
+    Turk's simplification (2000) and Simplygon's silhouette importance: a pixel on the edge of the drawn model, its
+    face's nearest corner. Once per job; holes count as outline too."""
+    import igl.embree
+    import numpy as np
+    from scipy import ndimage
+
+    from studio_bridge.game_look import RES, VIEWS, _origins
+
+    cache = _job_cache(in_path)
+    if "outline" not in cache:
+        original = original or _shaded(in_path)
+        V, F = np.asarray(original[0], np.float64), np.asarray(original[1], np.int64)
+        lo, hi = V.min(0), V.max(0)
+        centre, radius = (lo + hi) / 2, float(np.linalg.norm(hi - lo)) / 2 * 1.05  # as game_look.compare frames it
+        picked = np.zeros(len(V), bool)
+        for view in VIEWS.values():
+            d = -np.asarray(view, float)
+            d /= np.linalg.norm(d)
+            origins = _origins(centre, radius, view, RES)
+            hit = igl.embree.line_mesh_intersection(origins, np.repeat(d[None], len(origins), 0), V, F)
+            face = hit[:, 0].astype(np.int64)
+            met = (face >= 0).reshape(RES, RES)
+            edge = (met & ~ndimage.binary_erosion(met, border_value=0)).reshape(-1)
+            u, v = hit[edge, 1], hit[edge, 2]  # the hit is (1-u-v) of the face's first corner, u its second, v its third
+            picked[F[face[edge], np.argmax(np.stack([1 - u - v, u, v], 1), 1)]] = True
+        fd, name = tempfile.mkstemp(suffix=".f32")
+        os.close(fd)
+        Path(name).write_bytes(_keep_file(original, np.flatnonzero(picked)))
+        cache["outline"] = {"file": name, "vertices": int(picked.sum())}
+    return cache["outline"]["file"]
+
+
 def _looks_closer(in_path: Path, new: tuple[Path, list[float]], old: tuple[Path, list[float]], looked: dict[str, float]) -> bool:
     """Whether a cut looks closer to the original than another, by its light and shape alone (lightPct of
     the six views: the same for a cut to be baked, whose textures don't hold yet). For the rounds where the
@@ -1048,7 +1084,7 @@ class _BakeTooLong(RuntimeError):
 
 
 def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Path | None = None, quick: bool = False,
-          fill: bool = False, height: bool = False) -> dict[str, Any]:
+          fill: bool = False, height: bool = False, occlusion: bool = False) -> dict[str, Any]:
     """Bake the original's look onto the cut in place: Blender (tools_blender/bake.py) makes new UVs and
     bakes base colour, roughness, metalness and a normal map carrying the shape the cut took away, then
     tools_node/graft.mjs puts them into the cut itself, so its nodes, skins, clips and morph targets stay
@@ -1059,7 +1095,9 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     better (game_turn), then smooths steps the original has not got, thin dark lines (game_steps). The search's
     quick bakes skip both, so the budget picks stay as they were. `fill`: paint the empty texture between islands
     too (bake.py), for the far LOD levels' small textures. `height`: also a height map for parallax (bake.py), returned
-    as info["height"] with its file ("path", the caller's to keep or delete) and the depth Godot's parallax wants."""
+    as info["height"] with its file ("path", the caller's to keep or delete) and the depth Godot's parallax wants.
+    `occlusion`: also the original's occlusion and bent normal maps (bake.py), for the Godot package's specular
+    occlusion; returned as info["occlusion"] with their files ("paths", the caller's to keep or delete)."""
     turned = steps = None
     if not quick:
         from studio_bridge.game_steps import load_original, smooth_steps
@@ -1078,7 +1116,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     try:
         done = subprocess.run(
             [_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--",
-             str(heavy_copy), str(light_copy), str(work), json.dumps({"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": not _glb_json(in_path).get("textures"), **({"normalSuper": 1} if quick else {}), **({"fill": True} if fill else {}), **({"height": True} if height else {})})],
+             str(heavy_copy), str(light_copy), str(work), json.dumps({"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": not _glb_json(in_path).get("textures"), **({"normalSuper": 1} if quick else {}), **({"fill": True} if fill else {}), **({"height": True} if height else {}), **({"occlusion": True} if occlusion else {})})],
             capture_output=True,
             text=True,
             timeout=900,
@@ -1114,6 +1152,16 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
                               "godotScale": round(100 * depth * h["uvPerUnit"], 4), "missedTexels": h["missedTexels"]}
         else:
             info.pop("height", None)
+        if info.get("occlusion") and all((work / f"{k}.png").is_file() for k in ("occlusion", "bent")):
+            paths = {}
+            for k in ("occlusion", "bent"):
+                fd, kept = tempfile.mkstemp(suffix=".png")
+                os.close(fd)
+                shutil.copyfile(work / f"{k}.png", kept)
+                paths[k] = kept
+            info["occlusion"] = {**info["occlusion"], "paths": paths}
+        else:
+            info.pop("occlusion", None)
         return info
     except subprocess.TimeoutExpired as exc:
         raise _BakeTooLong(f"baking took over {exc.timeout:g} s") from exc
@@ -1204,7 +1252,7 @@ GUESS_MEAN_PCT = 0.076
 
 
 def _quick_look(in_path: Path, budget: int, texture_size: int, res: int, bake: bool, high: Path | None = None,
-                close_under: float | None = None) -> dict[str, Any]:
+                close_under: float | None = None, outline: bool = False) -> dict[str, Any]:
     """A quick cut (no second pass) looked at from the six views, baked when baking is on, and up close when
     from afar no more than `close_under` of it differs: past that the rung is lost anyway."""
     from studio_bridge.game_look import close_up, compare as look
@@ -1214,7 +1262,8 @@ def _quick_look(in_path: Path, budget: int, texture_size: int, res: int, bake: b
         fd, name = tempfile.mkstemp(suffix=".glb")
         os.close(fd)
         try:
-            job = {"targetTris": budget, "textureSize": texture_size, **({"forBake": True} if kind == "baked" else {})}
+            job = {"targetTris": budget, "textureSize": texture_size, **({"forBake": True} if kind == "baked" else {}),
+                   **({"priorityFile": _outline(in_path)} if outline else {})}
             if found := _hidden(in_path):
                 job["dropFile"] = found["file"]
             cut = _game_mjs(in_path, Path(name), job)
@@ -1254,7 +1303,7 @@ def _crumpled(budget: int, looked: dict[str, Any], purpose: dict[str, Any], bake
 
 
 def _auto_budget(in_path: Path, texture_size: int, ok_pct: float, purpose_name: str, purpose: dict[str, Any],
-                 bake: bool = False, bake_ok_pct: float | None = None) -> dict[str, Any]:
+                 bake: bool = False, bake_ok_pct: float | None = None, outline: bool = False) -> dict[str, Any]:
     """The smallest budget whose cut looks like the original (noticeablePct ≤ ok_pct, or bake_ok_pct for a
     baked cut: each was marked by eye on its own), by halving the ladder: a few quick cuts (no second pass)
     looked at from the six views, a borderline one redone in full. Bigger budgets look at least as good,
@@ -1267,7 +1316,7 @@ def _auto_budget(in_path: Path, texture_size: int, ok_pct: float, purpose_name: 
         return {"picked": len(faces), "okPct": ok_pct, "tried": []}
     ladder = [b for b in ladder if b < len(faces)] + [len(faces)]
     # Measured for the regular look only, the 384 px one.
-    guess = _guess(in_path, original, found, ladder, texture_size) if bake and purpose_name != "background" else None
+    guess = _guess(in_path, original, found, ladder, texture_size, outline) if bake and purpose_name != "background" else None
     original = None
     high = _unpacked(in_path) if bake else None  # unpacked once for every quick bake
     try:
@@ -1281,7 +1330,7 @@ def _auto_budget(in_path: Path, texture_size: int, ok_pct: float, purpose_name: 
                 pass
 
 
-def _guess(in_path: Path, original, found, ladder: list[int], texture_size: int) -> int | None:
+def _guess(in_path: Path, original, found, ladder: list[int], texture_size: int, outline: bool = False) -> int | None:
     """The rung of `ladder` the search looks at first (GUESS_MEAN_PCT): up GUESS_RUNGS until a quick cut stands off
     the original little enough on average, the last of them looked at when none does."""
     reference = _Reference(_visible(original, found))
@@ -1290,7 +1339,8 @@ def _guess(in_path: Path, original, found, ladder: list[int], texture_size: int)
         fd, name = tempfile.mkstemp(suffix=".glb")
         os.close(fd)
         try:
-            job = {"targetTris": budget, "textureSize": texture_size, "forBake": True, **({"dropFile": found["file"]} if found else {})}
+            job = {"targetTris": budget, "textureSize": texture_size, "forBake": True, **({"dropFile": found["file"]} if found else {}),
+                   **({"priorityFile": _outline(in_path, original)} if outline else {})}
             cut = _game_mjs(in_path, Path(name), job)
             off = reference.compare(Path(name), cut["shift"])[0]["meanPct"]
         finally:
@@ -1322,11 +1372,11 @@ def _search(in_path: Path, texture_size: int, ok_pct: float, purpose_name: str, 
         couldn't be cut or baked, after it was added to `tried`."""
         try:
             try:
-                step = _quick_look(in_path, ladder[mid], texture_size, purpose["res"], bake, high, close_under)
+                step = _quick_look(in_path, ladder[mid], texture_size, purpose["res"], bake, high, close_under, outline)
             except _BakeTooLong:
                 raise
             except RuntimeError:  # once more: a passing failure must not make the model heavier
-                step = _quick_look(in_path, ladder[mid], texture_size, purpose["res"], bake, high, close_under)
+                step = _quick_look(in_path, ladder[mid], texture_size, purpose["res"], bake, high, close_under, outline)
         except RuntimeError as exc:  # this budget couldn't be baked: a bigger one still may, and the report says so
             tried.append({"targetTris": ladder[mid], "failed": str(exc)[:160]})
             raise
@@ -1550,7 +1600,7 @@ def _game_prep_job(in_path: Path, out_path: Path, params: dict[str, Any]) -> dic
     texture_size = int(params.get("textureSize") or 2048)
     bake = bool(params.get("bake")) and _blender() is not None
     bake_ok_pct = float(params.get("maxNoticeablePct") or purpose["bakeOkPct"])
-    auto = _auto_budget(in_path, texture_size, ok_pct, purpose_name, purpose, bake=bake, bake_ok_pct=bake_ok_pct)
+    auto = _auto_budget(in_path, texture_size, ok_pct, purpose_name, purpose, bake=bake, bake_ok_pct=bake_ok_pct, outline=bool(params.get("outline")))
     plain = {k: v for k, v in params.items() if k not in ("autoBudget", "maxErrorPct", "maxNoticeablePct")}
     # No budget could be baked: every failure climbs a rung, so the search ended on the whole model, uncut. A cut
     # without a bake is lighter, and the plain ladder was marked by eye for it.
@@ -1558,7 +1608,7 @@ def _game_prep_job(in_path: Path, out_path: Path, params: dict[str, Any]) -> dic
     if bake_failed:
         bake = False
         plain.pop("bake", None)
-        auto = _auto_budget(in_path, texture_size, ok_pct, purpose_name, purpose)
+        auto = _auto_budget(in_path, texture_size, ok_pct, purpose_name, purpose, outline=bool(params.get("outline")))
     auto["purpose"] = purpose_name
     plain["closeCheck"] = bake and purpose_name != "background"  # a far-off prop is never seen up close
     report = _best_of(in_path, out_path, {**plain, "targetTris": auto["picked"]})
@@ -1634,6 +1684,8 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
         job["forBake"] = True
     if params.get("regularize") in ("light", "full"):
         job["regularize"] = params["regularize"]
+    if params.get("outline"):  # trial switch, off: the outline weighed in the cut (_outline)
+        job["priorityFile"] = _outline(in_path)
     # What no one sees is found first: the cut leaves it out, and the cut is measured against the rest.
     # Then the cut runs in node while this process gets the original ready to measure against; a huge
     # model is done one after the other, so the two copies of it don't sit in memory at once.
@@ -1805,11 +1857,16 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
             deviation, _ = reference.compare(out_path, result["shift"])
         see = {k: v for k, v in holes.items() if k != "originalFaces"}
 
-    height = None
+    height = occlusion = None
     if job.get("forBake"):
         baked = _bake(in_path, out_path, result["shift"], job["textureSize"], fill=bool(params.get("fill")),
-                      height=bool(params.get("height")))
+                      height=bool(params.get("height")), occlusion=bool(params.get("occlusion")))
         height = baked.get("height")
+        occlusion = baked.get("occlusion")
+        if params.get("occlusion"):
+            steps.append(f"occlusion and bent normal maps baked from the original ({occlusion['size']} px, mean {occlusion['meanAo']:g}): "
+                         "the Godot package dims reflections and ambient light in creases with them (glTF has no place for a bent normal)"
+                         if occlusion else "no occlusion maps: the bake gave none")
         if params.get("height"):
             steps.append(f"height map baked for parallax: grooves of the original down to {height['depthMm']:g} mm under the light surface "
                          "(white the surface, black the deepest; an engine's parallax reads it, glTF has no place for it, so it comes as height.png)"
@@ -1844,6 +1901,10 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
     if height:
         report["extraFiles"] = {**(report.get("extraFiles") or {}), "height.png": height.pop("path")}
         after["height"] = height
+    if occlusion:
+        paths = occlusion.pop("paths")
+        report["extraFiles"] = {**(report.get("extraFiles") or {}), "occlusion.png": paths["occlusion"], "bent.png": paths["bent"]}
+        after["occlusion"] = occlusion
 
     # How it looks next to the original from six fixed views, and the picture of it for the page. The
     # shape measuring is done: let its copy of the original go first, or a huge model sits in memory twice.
