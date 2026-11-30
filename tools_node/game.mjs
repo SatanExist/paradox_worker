@@ -51,6 +51,16 @@ const NORMAL_WEIGHT = 0.5;
 const UV_WEIGHT = 1.0;
 /** To a budget: enough normal weight to keep the shading, UVs left to the locked seams. */
 const BUDGET_NORMAL_WEIGHT = 0.2;
+/**
+ * For a bake the cut also moves the vertices it keeps (meshopt simplifyWithUpdate: each collapse puts the
+ * vertex where the surface it stands for is closest, as Simplygon and InstaLOD do). Kept at the original's
+ * own points, a cut on a convex part runs on chords inside the surface: outlines shaved by a pixel all round,
+ * thin barrels and antennas thinner (silhouette area -0.4 %, operative 1.5M at 5k). Moved, the Hunyuan operative
+ * read 2.61 -> 1.29 % noticeable at 10k (1024 px), 1.32 -> 0.59 at 20k, the Meshy pistol 11.1 -> 2.4 at 5k,
+ * the mech 14.9 -> 13.8, never worse; by eye "much closer", bare shape too (2026-11-30). Without a bake
+ * the old UVs and textures must stay where they are, so the plain cut keeps the original's points.
+ */
+const PLACE = Boolean(params.forBake);
 /** How much a rigged vertex's pull (skinPull) counts, in both modes: of 0.5, 1, 2 and 4, 1 bent best over the clips. */
 const SKIN_WEIGHT = 1.0;
 
@@ -386,11 +396,43 @@ function cut(prims, ratio, flags = []) {
     const target = Math.floor((p.indices.length / 3) * ratio) * 3;
     // Plain simplify takes no locks: with points to keep and nothing else to weigh, one zero attribute.
     const [attributes, stride, weights] = p.stride ? [p.attributes, p.stride, p.budgetWeights] : [new Float32Array(p.positions.length / 3), 1, [0]];
+    if (PLACE) {
+      const [kept] = budgetSimplify(placeRun(p.indices, p.positions, attributes, stride, weights, p.lock ?? null, target), Number.MAX_VALUE, flags, target);
+      [p.indices, p.positions, p.placed] = [Uint32Array.from(kept), kept.positions, true];
+      continue;
+    }
     const run = (limit, fl) => p.stride || p.lock
       ? MeshoptSimplifier.simplifyWithAttributes(p.indices, p.positions, 3, attributes, stride, weights, p.lock ?? null, target, limit, fl)
       : MeshoptSimplifier.simplify(p.indices, p.positions, 3, target, limit, fl);
     [p.indices] = budgetSimplify(run, Number.MAX_VALUE, flags, target);
   }
+}
+
+/**
+ * `run(limit, flags)` for budgetSimplify that moves the kept vertices (PLACE). simplifyWithUpdate writes into the
+ * arrays it gets, and budgetSimplify may try several times, so every try works on its own copies; the kept
+ * indices carry the moved positions along (`.positions`).
+ */
+function placeRun(indices, positions, attributes, stride, weights, lock, target) {
+  return (limit, fl) => {
+    const [idx, pos] = [indices.slice(), positions.slice()];
+    const [count, error] = MeshoptSimplifier.simplifyWithUpdate(idx, pos, 3, attributes.slice(), stride, weights, lock, target, limit, fl);
+    const kept = idx.subarray(0, count);
+    kept.positions = pos;
+    return [kept, error];
+  };
+}
+
+/** A point in world space back where its mesh holds it: the inverse of the column-major affine `m`. */
+function toLocal(m, x, y, z) {
+  const [a, b, c, d, e, f, g, h, i] = [m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]];
+  const [px, py, pz] = [x - m[12], y - m[13], z - m[14]];
+  const det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+  return [
+    ((e * i - f * h) * px - (b * i - c * h) * py + (b * f - c * e) * pz) / det,
+    (-(d * i - f * g) * px + (a * i - c * g) * py - (a * f - c * d) * pz) / det,
+    ((d * h - e * g) * px - (a * h - b * g) * py + (a * e - b * d) * pz) / det,
+  ];
 }
 
 /**
@@ -454,8 +496,23 @@ function cutTogether(prims, { targetTris = 0, error = Number.MAX_VALUE, budget =
   const weights = budget
     ? [BUDGET_NORMAL_WEIGHT, BUDGET_NORMAL_WEIGHT, BUDGET_NORMAL_WEIGHT, 0, 0, ...skin]
     : [NORMAL_WEIGHT, NORMAL_WEIGHT, NORMAL_WEIGHT, UV_WEIGHT, UV_WEIGHT, ...skin];
-  const run = (limit, fl) => MeshoptSimplifier.simplifyWithAttributes(indices, positions, 3, attributes, STRIDE, weights, lock, targetTris * 3, limit, fl);
+  const place = PLACE && budget;
+  const run = place
+    ? placeRun(indices, positions, attributes, STRIDE, weights, lock, targetTris * 3)
+    : (limit, fl) => MeshoptSimplifier.simplifyWithAttributes(indices, positions, 3, attributes, STRIDE, weights, lock, targetTris * 3, limit, fl);
   const [kept] = budgetSimplify(run, error, flags, targetTris * 3);
+  if (place) {
+    // the moved vertices back into each part, where its mesh holds them
+    prims.forEach((p, k) => {
+      const base = offsets[k];
+      p.positions = p.positions.slice();
+      for (let v = 0; v < p.positions.length / 3; v++) {
+        const w = (base + v) * 3;
+        p.positions.set(toLocal(p.matrix, kept.positions[w], kept.positions[w + 1], kept.positions[w + 2]), v * 3);
+      }
+      p.placed = true;
+    });
+  }
   // back to the parts: each triangle belongs to the part of its first vertex
   const owner = (v) => {
     let lo = 0;
@@ -576,6 +633,7 @@ for (const p of prims) {
     emptied++;
     continue;
   }
+  if (p.placed) p.prim.getAttribute("POSITION").setArray(p.positions);
   p.prim.setIndices(p.prim.getIndices().setArray(p.indices));
   compactPrimitive(p.prim);
 }
