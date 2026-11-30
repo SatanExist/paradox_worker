@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT))
 
 from studio_bridge.tools_ops import run_operation  # noqa: E402
 
-MODELS = Path(os.environ.get("GOLDEN_MODELS", "C:/Users/Admin/Desktop/game_prep_corpus"))
+MODELS = Path(os.environ.get("GOLDEN_MODELS", "C:/Users/Admin/Desktop/game_prep_corpus_НАШИ_РЕЗУЛЬТАТЫ_окт"))
 STORE = ROOT / "scripts" / "golden" / f"{platform.system().lower()}.json"
 
 # (name, operation, model file, params): small models, but every main path of each tool is used once
