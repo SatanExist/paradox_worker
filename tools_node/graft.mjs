@@ -198,7 +198,9 @@ for (const mesh of doc.getRoot().listMeshes()) {
     vertices += pick.length;
     for (const semantic of prim.listSemantics()) {
       const accessor = prim.getAttribute(semantic);
-      if (semantic === "NORMAL" || semantic.startsWith("TEXCOORD_")) prim.setAttribute(semantic, null);
+      // Vertex colours are in the baked base colour now (Blender's glTF import multiplies COLOR_0 in, as glTF
+      // says): kept, an engine would multiply them in a second time.
+      if (semantic === "NORMAL" || semantic.startsWith("TEXCOORD_") || (!normalOnly && semantic.startsWith("COLOR_"))) prim.setAttribute(semantic, null);
       else prim.setAttribute(semantic, picked(accessor, pick));
     }
     for (const target of prim.listTargets()) {

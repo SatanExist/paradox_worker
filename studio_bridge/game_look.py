@@ -64,6 +64,7 @@ def _load(path: Path, tex: int = TEX) -> dict[str, Any]:
         return None if t is None else np.asarray(t.convert("RGB").resize((tex, tex), Image.BOX), np.float32) / 255
 
     verts, faces, normals, uvs, owner, mats, offset = [], [], [], [], [], [], 0
+    cols, coloured = [], False
     for node in scene.graph.nodes_geometry:
         matrix, name = scene.graph[node]
         if world is not None:
@@ -78,6 +79,22 @@ def _load(path: Path, tex: int = TEX) -> dict[str, Any]:
         faces.append(wf + offset)
         uv = getattr(geom.visual, "uv", None)
         uvs.append(np.asarray(uv, float)[corner] if uv is not None and len(uv) == len(geom.vertices) else np.zeros((len(gv), 2)))
+        # COLOR_0 multiplies the base colour (glTF 3.7.2.1): Unique3D, InstantMesh and TripoSR carry all their colour
+        # there. trimesh keeps it beside a material, or as the colours of a mesh without one. Linear in the file,
+        # turned to sRGB to multiply the texture as it is read here (exact for no texture, as Blender bakes it).
+        c = getattr(geom.visual, "vertex_attributes", {}).get("color")
+        if c is None and getattr(geom.visual, "kind", None) == "vertex":
+            c = geom.visual.vertex_colors
+        if c is not None and len(c) == len(geom.vertices):
+            # as the file stores them: bytes or 16-bit (normalized) or floats 0..1 (gltf-transform writes floats
+            # after the repair's weld; the harp's colours read 0.01..1 there, 3..255 in the upload)
+            c = np.asarray(c)
+            scale = float(np.iinfo(c.dtype).max) if np.issubdtype(c.dtype, np.integer) else 1.0
+            lin = c[corner, :3].astype(np.float32) / scale
+            cols.append(np.where(lin <= 0.0031308, lin * 12.92, 1.055 * lin ** (1 / 2.4) - 0.055))
+            coloured = True
+        else:
+            cols.append(np.ones((len(gv), 3), np.float32))
         owner.append(np.full(len(geom.faces), len(mats)))
         mat = getattr(geom.visual, "material", None)
         factor = getattr(mat, "baseColorFactor", None)
@@ -108,7 +125,8 @@ def _load(path: Path, tex: int = TEX) -> dict[str, Any]:
     det = np.where(np.abs(det) < 1e-12, 1e-12, det)
     T = (e1 * d2[:, 1:2] - e2 * d1[:, 1:2]) / det[:, None]
     B = (e2 * d1[:, 0:1] - e1 * d2[:, 0:1]) / det[:, None]
-    return {"V": V, "F": F, "N": np.vstack(normals), "UV": UV, "owner": np.concatenate(owner), "mats": mats, "T": T, "B": B}
+    return {"V": V, "F": F, "N": np.vstack(normals), "UV": UV, "owner": np.concatenate(owner), "mats": mats, "T": T, "B": B,
+            "C": np.vstack(cols) if coloured else None}
 
 
 def _sample(img, uv):
@@ -181,6 +199,8 @@ def _draw(m: dict[str, Any], centre, radius: float, view, res: int = RES, away: 
             hand = np.sign((np.cross(N0, T) * B).sum(1, keepdims=True))
             mapped = T * tn[:, 0:1] + np.cross(N0, T) * np.where(hand == 0, 1, hand) * tn[:, 1:2] + N0 * tn[:, 2:3]
             n[sel] = mapped / np.linalg.norm(mapped, axis=1, keepdims=True).clip(1e-12)
+    if m.get("C") is not None:  # only a model with vertex colours: the others' pictures stay bit for bit
+        albedo *= (m["C"][corners] * w).sum(1)
 
     light = -d + up * 0.5 + right * 0.3
     light /= np.linalg.norm(light)

@@ -51,6 +51,13 @@ def _glb_json(path: Path) -> dict[str, Any]:
         return json.loads(fh.read(struct.unpack("<I", head[12:16])[0]))
 
 
+def _has_colour(meta: dict[str, Any]) -> bool:
+    """Colour of its own to bake: textures, or colours on the vertices (COLOR_0 multiplies the base colour in glTF;
+    Unique3D, InstantMesh and TripoSR give no texture, only vertex colours)."""
+    return bool(meta.get("textures")) or any(
+        "COLOR_0" in p.get("attributes", {}) for m in meta.get("meshes", []) for p in m.get("primitives", []))
+
+
 def _world_node(path: Path):
     """The transform of a root node named "world", which trimesh takes for its own base frame and drops
     (TRELLIS, TripoSR, Step1X and Hi3DGen name their root so); None when there is none or it does nothing."""
@@ -1078,7 +1085,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     try:
         done = subprocess.run(
             [_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--",
-             str(heavy_copy), str(light_copy), str(work), json.dumps({"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": not _glb_json(in_path).get("textures"), **({"normalSuper": 1} if quick else {}), **({"fill": True} if fill else {}), **({"height": True} if height else {})})],
+             str(heavy_copy), str(light_copy), str(work), json.dumps({"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": not _has_colour(_glb_json(in_path)), **({"normalSuper": 1} if quick else {}), **({"fill": True} if fill else {}), **({"height": True} if height else {})})],
             capture_output=True,
             text=True,
             timeout=900,
@@ -1535,6 +1542,8 @@ def _mended(in_path: Path) -> dict[str, Any] | None:
         path.unlink(missing_ok=True)
         return None
     steps = []
+    if result.get("relabelled"):
+        steps.append(f"read {result['relabelled']} textures by their content: the file named the wrong image format for them (as Godot and browsers do)")
     if result.get("duplicates"):
         steps.append(f"removed {result['duplicates']} duplicate triangles (the same triangle twice: it flickers in an engine and spends the budget)")
     if result["stitched"]:

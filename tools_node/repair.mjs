@@ -1,12 +1,12 @@
 // node repair.mjs <in.glb> <out.glb>
 // Mends what a broken model shows as holes before anything else looks at it: T-junctions are stitched and
 // triangles turned inside out are turned back (one-way per piece, closed pieces outward); exact duplicate
-// triangles are dropped. Run first by
+// triangles are dropped; images whose label names another format than their bytes are relabelled. Run first by
 // game_prep (tools_ops.py), so the search for hidden faces, the cut, the bake and the look check all see the
 // mended model, as mesh tools do (Blender's Recalculate Outside, CGAL's repair before processing).
-// Writes <out.glb> only when it mended something; prints {before, duplicates, stitched, turned, wrote} as JSON,
+// Writes <out.glb> only when it mended something; prints {before, relabelled, duplicates, stitched, turned, wrote} as JSON,
 // `before` being the original as the user uploaded it.
-import { Logger, NodeIO } from "@gltf-transform/core";
+import { ImageUtils, Logger, NodeIO } from "@gltf-transform/core";
 import { ALL_EXTENSIONS } from "@gltf-transform/extensions";
 import { dedup, dequantize, weld } from "@gltf-transform/functions";
 import draco3d from "draco3dgltf";
@@ -385,6 +385,26 @@ function stitchTJunctions(doc) {
   return stitched;
 }
 
+/**
+ * Images labelled one format whose bytes are another: Hunyuan3D-2.1 writes JPEG bytes in a data URI labelled
+ * image/png (held-out knight, 2026-11-30). Tools that trust the label read the JPEG as a PNG (the knight's colour
+ * came out 65536 x 4292542531 px) and the texture resize failed. Godot and browsers decode by the bytes, and the
+ * glTF validator counts a wrong label as an error, so the label is set from the bytes (gltf-transform's own
+ * detection, the formats it can read). An image it can't recognise keeps its label.
+ */
+function relabelImages(doc) {
+  let n = 0;
+  for (const t of doc.getRoot().listTextures()) {
+    const image = t.getImage();
+    const real = image ? ImageUtils.getMimeType(image) : null;
+    if (real && real !== t.getMimeType()) {
+      t.setMimeType(real);
+      n++;
+    }
+  }
+  return n;
+}
+
 await MeshoptDecoder.ready;
 await MeshoptSimplifier.ready;
 const io = new NodeIO()
@@ -395,6 +415,8 @@ const io = new NodeIO()
   });
 const doc = await io.read(input);
 doc.setLogger(new Logger(Logger.Verbosity.ERROR));
+// first, so the original's stats read the textures' real sizes
+const relabelled = relabelImages(doc);
 const before = stats(doc, input);
 // as game.mjs reads it: plain geometry, identical vertices merged (UV seams stay split)
 await doc.transform(dequantize());
@@ -406,6 +428,6 @@ await doc.transform(dedup(), weld());
 const duplicates = dropDuplicates(doc); // first: a copy would make its edges look shared by three
 const stitched = stitchTJunctions(doc);
 const turned = orientOutward(doc);
-const wrote = duplicates + stitched + turned > 0;
+const wrote = relabelled + duplicates + stitched + turned > 0;
 if (wrote) await io.write(output, doc);
-console.log(JSON.stringify({ before, duplicates, stitched, turned, wrote }));
+console.log(JSON.stringify({ before, relabelled, duplicates, stitched, turned, wrote }));

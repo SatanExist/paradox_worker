@@ -15,6 +15,7 @@ import json
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -84,6 +85,27 @@ def imported(path):
 
 
 high = imported(HIGH)
+
+
+def spec_default_material(objects, path):
+    """A part with no material is drawn with glTF's default one: metallic 1, roughness 1 (glTF 2.0, 3.9.6), as
+    three.js and the look check draw it. Blender's importer gives such a part its own "DefaultMaterial", a
+    Principled BSDF at metallic 0, roughness 0.5: TripoSR's knight (vertex colours only) came out baked as dull
+    plastic beside an original drawn as rough metal, and the look check called every baked cut 93% different
+    (2026-11-30). The file's own materials keep their names, so only the importer's stand-ins are set."""
+    with open(path, "rb") as fh:
+        head = fh.read(20)
+        own = {m.get("name") for m in json.loads(fh.read(struct.unpack("<I", head[12:16])[0])).get("materials", [])}
+    for o in objects:
+        for material in o.data.materials:
+            if material and material.name.startswith("DefaultMaterial") and material.name not in own and material.node_tree:
+                for node in material.node_tree.nodes:
+                    if node.type == "BSDF_PRINCIPLED":
+                        node.inputs["Metallic"].default_value = 1.0
+                        node.inputs["Roughness"].default_value = 1.0
+
+
+spec_default_material(high, HIGH)
 # game.mjs stood the light one on the floor: move the heavy one the same way (glTF's Y up is Blender's Z).
 sx, sy, sz = PARAMS.get("shift", [0, 0, 0])
 for o in bpy.data.objects:
