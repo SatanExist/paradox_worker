@@ -3,8 +3,8 @@
 # Tags: ghcr.io/satanexist/paradox_worker:tools-sha-<short>
 #
 # Kept small on purpose: trimesh + pymeshlab cover print prep, libigl (its CGAL booleans) + cgal (Alpha Wrap) the
-# solid, scikit-image the voxel fallback; Node + gltf-transform unpack compressed GLBs
-# (Draco / meshopt / quantized) before trimesh reads them and run game prep
+# solid, manifold3d the fast union of clean pieces, scikit-image the voxel fallback; Node + gltf-transform unpack
+# compressed GLBs (Draco / meshopt / quantized) before trimesh reads them and run game prep
 # (game.mjs: simplify + sharp for textures). Blender (headless) goes in its own image.
 
 # gltf-transform and its decoders are plain JS + wasm: installed here, copied over with the node binary.
@@ -12,7 +12,7 @@ FROM node:20-slim AS tools_node
 WORKDIR /app/tools_node
 COPY tools_node/package.json tools_node/package-lock.json ./
 RUN npm ci --omit=dev
-COPY tools_node/decode.mjs tools_node/game.mjs tools_node/graft.mjs tools_node/lod.mjs tools_node/pose.mjs tools_node/repair.mjs tools_node/stats.mjs tools_node/tangents.mjs ./
+COPY tools_node/decode.mjs tools_node/simplify.mjs tools_node/game.mjs tools_node/graft.mjs tools_node/lod.mjs tools_node/pose.mjs tools_node/repair.mjs tools_node/stats.mjs tools_node/tangents.mjs ./
 
 FROM python:3.11-slim
 
@@ -30,7 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN pip install --upgrade pip && \
     pip install runpod requests boto3 "numpy<2.3" scipy networkx "trimesh==4.5.3" "pymeshlab==2023.12.post3" \
-        "libigl==2.6.3" "scikit-image==0.26.0" "cgal==6.0.1.post202410241521" "coacd==1.0.14"
+        "libigl==2.6.3" "scikit-image==0.26.0" "cgal==6.0.1.post202410241521" "coacd==1.0.14" \n        "manifold3d==3.5.4"
 
 COPY studio_bridge/__init__.py /app/studio_bridge/__init__.py
 COPY studio_bridge/mesh_repair.py /app/studio_bridge/mesh_repair.py
@@ -45,8 +45,7 @@ COPY --from=tools_node /usr/local/bin/node /usr/local/bin/node
 COPY --from=tools_node /app/tools_node /app/tools_node
 ENV TOOLS_NODE_DIR=/app/tools_node
 
-RUN python -c "import trimesh, pymeshlab, runpod, coacd, igl, igl.copyleft.cgal, igl.embree, skimage.measure, CGAL.CGAL_Alpha_wrap_3, studio_bridge.print_remesh, studio_bridge.print_solid, studio_bridge.game_collision, studio_bridge.game_godot, studio_bridge.game_lod, studio_bridge.game_look, studio_bridge.game_steps, studio_bridge.game_turn; from studio_bridge.tools_ops import OPERATIONS; print('tools ok', sorted(OPERATIONS))" && \
-    cd /app/tools_node && node -e "Promise.all([import('@gltf-transform/core'), import('sharp'), import('three'), import('mikktspace')]).then(([, s, t]) => console.log('gltf-transform ok, sharp', s.default.versions.sharp, 'three', t.REVISION))"
+RUN python -c "import trimesh, pymeshlab, runpod, coacd, igl, igl.copyleft.cgal, igl.embree, skimage.measure, CGAL.CGAL_Alpha_wrap_3, manifold3d, studio_bridge.print_remesh, studio_bridge.print_solid, studio_bridge.game_collision, studio_bridge.game_godot, studio_bridge.game_lod, studio_bridge.game_look, studio_bridge.game_steps, studio_bridge.game_turn; from studio_bridge.tools_ops import OPERATIONS; print('tools ok', sorted(OPERATIONS))" && \n    cd /app/tools_node && node -e "Promise.all([import('@gltf-transform/core'), import('sharp'), import('three'), import('mikktspace')]).then(([, s, t]) => console.log('gltf-transform ok, sharp', s.default.versions.sharp, 'three', t.REVISION))"
 
 ARG PARADOX_BUILD_SHA=dev
 ENV PARADOX_BUILD_SHA=${PARADOX_BUILD_SHA}

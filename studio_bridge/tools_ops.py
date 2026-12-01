@@ -10,7 +10,16 @@ unpacked first with gltf-transform (tools_node/decode.mjs): trimesh would read t
               fill a hollow skin, or a 0.5 mm wrap, whichever lost nothing and filled more); the voxel rebuild
               (print_remesh) is the fallback; optionally scale to a height in mm, stand the model
               on the plate (Y up, base at 0). Pieces hanging in mid-air are reported and removed unless
-              params["floating"] is "keep"; the other choice is written too, as the "alternate" file
+              params["floating"] is "keep"; the other choice is written too, as the "alternate" file.
+              Walls thinner than the printer holds are thickened from inside; thin details seen from both
+              sides grow on both, unless params["thinDetails"] is "keep". What is still thin is reported as
+              spots ("thinSpots"). It is stood steady (print_solid.stand: bottom cut flat, laid down, or a
+              base; "stand" in the report), unless params["stand"] is "keep"; params["base"] "none" adds no
+              base. For FDM, a way up that PrusaSlicer finds faster and lighter is suggested ("printTurn": the
+              file stays as it stands; no slicer, no suggestion), and the brim PrusaSlicer finds keeps it on the
+              plate ("brim", print_slicer.brim_needed). params["printer"]
+              is "fdm" (default) or "resin": every physical threshold comes from it (print_solid.Printer);
+              for fdm params["nozzleMm"] 0.25 or 0.6 picks another nozzle (0.4 otherwise, print_solid.NOZZLES)
   game_prep   cut triangles to a budget and shrink textures, keeping materials and UVs
               (gltf-transform: tools_node/game.mjs), stand the model on the floor
   auto_rig    a skeleton and skin weights for any creature (SkinTokens, tools_rig/); the one tool that needs a
@@ -36,8 +45,23 @@ TOOLS_NODE = Path(os.getenv("TOOLS_NODE_DIR", Path(__file__).resolve().parents[1
 TOOLS_BLENDER = Path(__file__).resolve().parents[1] / "tools_blender"
 PACKED = {"KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_mesh_quantization"}
 DEFAULT_PRINT_HEIGHT_MM = 120.0
+# Detail finer than this at print size can't be printed (an FDM layer is 0.1-0.2 mm, a resin pixel ~0.03 mm), but
+# AI models carry plenty of it: direct3ds2_knight's 6.7M triangles fit in 1.66M within 0.01 mm. Every later step
+# costs memory and time per triangle, so it goes first; only on models big enough for it to matter.
+FINE_DETAIL_MM = 0.01
+FINE_DETAIL_LOCK_MM = 0.02  # a spot the first pass moved farther than this is kept as it was
+FINE_DETAIL_FROM_FACES = 500_000
+# Up to this size the model as it came is kept beside the lighter one, for the repair to fall back on.
+FULL_DETAIL_KEPT_UP_TO_FACES = 2_000_000
+# The worker's memory: past this the guard stops a run before the container's limit kills the whole worker.
+TOOLS_MEMORY_GB = float(os.getenv("TOOLS_MEMORY_GB") or 7.0)
+# A run stopped for memory is tried once more with detail merged this coarsely: still under an FDM layer.
+FINE_DETAIL_RETRY_MM = 0.05
+GUARDED = {"print_prep"}
 SOLID_STEPS = {
     "repair": "made one closed solid (holes patched)",
+    "restored": "made one closed solid (holes patched, lost pieces given back)",
+    "filled": "made one closed solid (hollow skin filled, its own surface kept)",
     "solidify": "made one closed solid (hollow skin filled)",
     "wrap": "made one closed solid (wrapped 0.5 mm)",
 }
@@ -131,6 +155,65 @@ def _unpacked(path: Path) -> Path:
     return out
 
 
+def _merge_fine_detail(mesh, mm_per_unit: float, limit_mm: float = FINE_DETAIL_MM, always: bool = False):
+    """Collapse triangles while the surface stays within FINE_DETAIL_MM at print size (tools_node/simplify.mjs,
+    meshoptimizer; open borders locked). meshoptimizer's own error reads low at tips and sharp edges (a first
+    pass moved 94 of direct3ds2_knight's 3.4M vertices over 0.1 mm, one 0.45 mm), so the distance is measured
+    here, and spots that moved more than FINE_DETAIL_LOCK_MM are locked, with the vertices round them, for a
+    second pass. Returns the lighter mesh and what was done; the mesh itself and None when the model is small
+    or nothing could go."""
+    import igl
+    import numpy as np
+    import trimesh
+
+    faces_before = len(mesh.faces)
+    node = shutil.which("node")
+    if (faces_before < FINE_DETAIL_FROM_FACES and not always) or not node or not (TOOLS_NODE / "simplify.mjs").is_file():
+        return mesh, None
+    lock_mm = FINE_DETAIL_LOCK_MM * limit_mm / FINE_DETAIL_MM
+    V0, F0 = np.asarray(mesh.vertices, np.float64), np.asarray(mesh.faces, np.int64)
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        V0.astype(np.float32).tofile(tmp / "v.f32")
+        F0.astype(np.uint32).tofile(tmp / "f.u32")
+        locked = None
+        for _ in range(2):
+            args = [node, str(TOOLS_NODE / "simplify.mjs"), str(tmp / "v.f32"), str(tmp / "f.u32"),
+                    repr(float(limit_mm / mm_per_unit)), str(tmp / "out.u32")]
+            if locked is not None:
+                locked.astype(np.uint8).tofile(tmp / "lock.u8")
+                args.append(str(tmp / "lock.u8"))
+            done = subprocess.run(args, capture_output=True, text=True, timeout=600)
+            if done.returncode != 0:
+                print(f"fine detail kept: {done.stderr.strip()[-300:]}")
+                return mesh, None
+            faces = np.fromfile(tmp / "out.u32", dtype=np.uint32).astype(np.int64).reshape(-1, 3)
+            if len(faces) == 0 or len(faces) >= faces_before:
+                return mesh, None
+            # Every original vertex against the new surface, in mm (vertices are reused, so unused ones are fine).
+            moved = np.sqrt(igl.point_mesh_squared_distance(V0, V0, faces)[0]) * mm_per_unit
+            far = moved > lock_mm
+            if not far.any():
+                break
+            ring = np.zeros(len(V0), dtype=bool)
+            ring[F0[far[F0].any(axis=1)].ravel()] = True  # the far vertices and the ones round them
+            locked = ring if locked is None else locked | ring
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    light = trimesh.Trimesh(V0, faces, process=False)
+    light.remove_unreferenced_vertices()
+    # And back: fixed points on the new surface (the same every run) to the original.
+    pts, _ = trimesh.sample.sample_surface(light, 200_000, seed=0)
+    back = np.sqrt(igl.point_mesh_squared_distance(pts, V0, F0)[0]) * mm_per_unit
+    return light, {
+        "faces": [faces_before, int(len(light.faces))],
+        "maxMm": round(float(max(moved.max(), back.max())), 4),
+        "p999Mm": round(float(np.percentile(moved, 99.9)), 4),
+        "lockedVertices": int(locked.sum()) if locked is not None else 0,
+        "limitMm": limit_mm,
+    }
+
+
 def _load(path: Path):
     """Load for mesh work, refusing a model that came out empty or flat rather than 'fixing' it."""
     plain = _unpacked(path)
@@ -188,9 +271,13 @@ def _close_holes_pymeshlab(mesh, max_hole_size: int):
 
 
 def print_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str, Any]:
+    import time
+
     import numpy as np
     import trimesh
 
+    t0 = time.time()
+    timings: dict[str, float] = {}
     mesh = _load(in_path)
     steps: list[str] = []
 
@@ -201,11 +288,19 @@ def print_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
     mesh.update_faces(mesh.nondegenerate_faces())
     mesh.update_faces(mesh.unique_faces())
     mesh.remove_unreferenced_vertices()
+    from studio_bridge.print_solid import zip_rims
+
+    mesh = zip_rims(mesh)  # open rims lying on each other, a hair apart, sewn shut too
     before = _print_checks(mesh)
     steps.append("welded")
+    timings["load"] = round(time.time() - t0, 1)
+    t = time.time()
 
     height_mm = params.get("heightMm")
-    remesh = solid = None
+    from studio_bridge.print_solid import printer_for
+
+    printer = printer_for(params.get("printer"), params.get("nozzleMm"))
+    remesh = solid = fine = thin = None
     # The solid is made at a print scale: the tolerances (a 3 mm ball, 0.5 mm wrap, 1 mm loss) are physical.
     # Without a height the model is taken as a typical figurine; very small or large prints are worked at
     # the nearest sane size, so the tolerances scale with them.
@@ -213,11 +308,30 @@ def print_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
     work_mm = min(max(float(height_mm or DEFAULT_PRINT_HEIGHT_MM), 40.0), 250.0)
     mm_per_unit = work_mm / current if current > 0 else 1000.0
     try:
-        from studio_bridge.print_solid import make_solid
+        from studio_bridge.print_solid import _lean, make_solid
 
-        mesh, solid = make_solid(mesh, mm_per_unit)
+        # A run the memory guard stopped comes back with coarser detail (see run_operation).
+        retry_mm = params.get("fineDetailMm")
+        full = mesh if len(mesh.faces) <= FULL_DETAIL_KEPT_UP_TO_FACES and not retry_mm else None
+        mesh, fine = _merge_fine_detail(mesh, mm_per_unit, float(retry_mm or FINE_DETAIL_MM), always=bool(retry_mm))
+        if fine:
+            timings["fineDetail"] = round(time.time() - t, 1)
+            steps.append(f"detail finer than {fine['limitMm']:g} mm merged: {fine['faces'][0]:,} → {fine['faces'][1]:,} triangles")
+
+        # The checks above left trimesh's edge tables on the mesh, alive through the whole solid step.
+        mesh, solid = make_solid(_lean(mesh), mm_per_unit, full=_lean(full) if fine and full is not None else None, printer=printer,
+                                 thicken_seen=str(params.get("thinDetails") or "thicken") != "keep")
+        full = None
+        if solid.get("repairedFromFull"):
+            steps.append("the repair needed the full detail: done on the model as it came")
         solid["atHeightMm"] = work_mm
         steps.append(SOLID_STEPS.get(solid["method"], "made one closed solid"))
+        th = solid.get("thickened")
+        if th:
+            text = f"thin walls thickened to {th['toMm']:g} mm from inside ({th['addedCm3']:g} cm³ added)"
+            if th["bothSeen"]:
+                text += "; thin details seen from both sides grew a little on both"
+            steps.append(text)
         if solid.get("thinWalls"):
             steps.append(f"walls stay thin (about {solid['resultWallMm']:g} mm): it may print as a fragile shell")
     except Exception as exc:  # the old path: close holes, and rebuild from voxels when that falls short
@@ -235,17 +349,23 @@ def print_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
                 steps.append(f"rebuilt as a closed solid ({remesh['voxelMm']:g} mm detail)")
     trimesh.repair.fix_normals(mesh)
     steps.append("normals fixed")
+    timings["solid"] = round(time.time() - t, 1)
+    t = time.time()
 
     # Pieces hanging in mid-air: the user chooses, the default is to remove them. Both files are made, so
     # the choice is instant; the main one follows params["floating"], the other goes out as "alternate".
+    # Only pieces farther from the model than their own length are left by now: the bridge step pins the rest,
+    # chained (a cage's rods hang by other rods), so a fallen-apart cage comes here whole.
     from studio_bridge.print_solid import split_floating
 
     try:
-        body, pieces, about = split_floating(mesh, mm_per_unit)
+        body, pieces, about = split_floating(mesh, mm_per_unit, printer)
     except Exception as exc:  # a report extra: never worth failing the print for
         print(f"floating pieces not checked: {exc}")
         body, pieces, about = mesh, None, []
     keep = str(params.get("floating") or "remove") == "keep"
+    timings["floating"] = round(time.time() - t, 1)
+    t = time.time()
 
     # Scale and plate placement come from the body alone, so both files line up and the body sits on Y=0.
     s = 1.0
@@ -259,6 +379,123 @@ def print_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
             m.apply_scale(s)
             m.apply_translation(shift)
     steps.append("placed on plate")
+    to_mm = 1000.0 if height_mm else mm_per_unit  # the file is in metres when a height was asked for
+
+    # Standing steady on the plate and later on a shelf: upright as made, its bottom cut flat if need be; an
+    # object the generator stood on its tip is laid down, a figure that can't stand gets a base.
+    stood = None
+    moved = None  # the move the pieces followed, for their report positions
+    if str(params.get("stand") or "auto") != "keep":
+        from studio_bridge.print_solid import STEADY_TIP_DEG, stand
+
+        try:
+            new, T, stood = stand(trimesh.Trimesh(np.asarray(body.vertices) * to_mm, body.faces, process=False),
+                                  printer, base=str(params.get("base") or "auto"))
+            if new is not None:
+                body = trimesh.Trimesh(np.asarray(new.vertices) / to_mm, new.faces, process=False)
+                if pieces is not None:
+                    T = T.copy()
+                    T[:3, 3] /= to_mm
+                    pieces.apply_transform(T)
+                    moved = T
+            if stood["pose"] == "lying":
+                steps.append("laid down: it can't stand upright")
+            if stood.get("cutMm"):
+                steps.append(f"bottom cut flat by {stood['cutMm']:g} mm to stand on the plate ({stood['cutCm3']:g} cm³)")
+            if stood.get("base"):
+                b = stood["base"]
+                steps.append(f"added a base {b['diameterMm']:g} mm across and {b['heightMm']:g} mm high: it couldn't stand alone")
+            tip = stood["tipDeg"]
+            steps.append(f"stands steady: tips over only past {tip:.0f}°" if tip >= STEADY_TIP_DEG else
+                         f"wobbly: a knock past {max(tip, 0):.0f}° tips it over; a base would steady it")
+        except Exception as exc:  # a report extra: never worth failing the print for
+            print(f"standing not checked: {exc}")
+    timings["stand"] = round(time.time() - t, 1)
+    t = time.time()
+
+    # Whether it fits the printer at the size asked for, turned about the vertical if only so; checked only when a
+    # size was asked for (otherwise the file keeps its own units and the size it prints at isn't known).
+    plate = None
+    if height_mm:
+        from studio_bridge.print_solid import plate_fit
+
+        try:
+            plate = plate_fit(trimesh.Trimesh(np.asarray(body.vertices) * to_mm, body.faces, process=False), printer)
+            W, D, H = (f"{v:g}" for v in plate["plateMm"])
+            if plate["fits"] and plate["turnDeg"]:
+                a = np.radians(plate["turnDeg"])
+                T = np.array([[np.cos(a), 0, np.sin(a), 0], [0, 1, 0, 0], [-np.sin(a), 0, np.cos(a), 0], [0, 0, 0, 1]])
+                turned = trimesh.transform_points(np.asarray(body.vertices), T)
+                lo, hi = turned.min(0), turned.max(0)
+                T[0, 3], T[2, 3] = -(lo[0] + hi[0]) / 2, -(lo[2] + hi[2]) / 2
+                body.apply_transform(T)
+                if pieces is not None:
+                    pieces.apply_transform(T)
+                    moved = T if moved is None else T @ moved
+                steps.append(f"turned {plate['turnDeg']:g}° on the plate to fit the printer ({W} × {D} mm)")
+            elif not plate["fits"]:
+                plate["maxHeightMm"] = int(float(height_mm) * plate["scale"])
+                steps.append(f"too big for the printer ({W} × {D} × {H} mm): choose a height of {plate['maxHeightMm']} mm or less")
+        except Exception as exc:  # a report extra: never worth failing the print for
+            print(f"plate not checked: {exc}")
+    too_big = plate is not None and not plate["fits"]  # the slicer refuses it: no turn or brim advice to look for
+    timings["plate"] = round(time.time() - t, 1)
+    t = time.time()
+
+    # Walls thinner than the printer holds, measured at the size it prints at (in its own units at the working
+    # scale when no height was asked for). Positions as the floating pieces'.
+    from studio_bridge.print_solid import thin_spots
+
+    try:
+        thin = thin_spots(trimesh.Trimesh(np.asarray(body.vertices) * to_mm, body.faces, process=False), printer)
+        for spot in thin["spots"]:
+            spot["centerMm"] = [round(v / to_mm * 1000.0, 1) for v in spot["centerMm"]]
+            spot["sizeMm"] = [round(v / to_mm * 1000.0, 1) for v in spot["sizeMm"]]
+        if thin["spots"]:  # how much, not just whether: a 0.05 % fin edge and a 50 % paper skin read differently
+            pct = lambda x: f"{x * 100:.2g} %"  # noqa: E731
+            text = f"thin walls: {pct(thin['share'])} of the surface is under {printer.min_wall_mm:g} mm and may break"
+            if thin["unprintableShare"] > 0:
+                text += f"; {pct(thin['unprintableShare'])} is under {printer.min_print_mm:g} mm and won't print"
+            steps.append(text)
+    except Exception as exc:  # a report extra: never worth failing the print for
+        print(f"wall thickness not checked: {exc}")
+    timings["thickness"] = round(time.time() - t, 1)
+    t = time.time()
+
+    # Which way up it prints with least support: a suggestion beside the file, which stays as it stands.
+    turn = None
+    if printer.name == "fdm" and not too_big:
+        from studio_bridge.print_solid import print_turn
+
+        try:
+            turn = print_turn(trimesh.Trimesh(np.asarray(body.vertices) * to_mm, body.faces, process=False), printer)
+            if "turned" in turn:
+                steps.append(f"prints {turn['turned']['savedMinutes']:.0f} min faster with {turn['turned']['savedGrams']:g} g less plastic "
+                             f"turned another way up (PrusaSlicer: {printer.slicer_name})")
+        except Exception as exc:  # a report extra: never worth failing the print for
+            print(f"print turn not checked: {exc}")
+    timings["printTurn"] = round(time.time() - t, 1)
+    t = time.time()
+
+    # How wide a brim keeps it on the plate while it prints, as it stands and turned the suggested way.
+    brim = None
+    if printer.name == "fdm" and not too_big:
+        from studio_bridge.print_slicer import brim_needed
+
+        try:
+            mesh_mm = trimesh.Trimesh(np.asarray(body.vertices) * to_mm, body.faces, process=False)
+            brim = brim_needed(mesh_mm, ini=printer.slicer_ini)
+            if brim is not None and brim["brimMm"] > 0:
+                steps.append(f"may come loose from the plate while printing: turn on a {brim['brimMm']} mm brim in the slicer"
+                             + ("" if brim["holds"] else " (PrusaSlicer still finds it loose even so)"))
+            if brim is not None and turn is not None and "turned" in turn:
+                turned_brim = brim_needed(mesh_mm, turn["turned"]["rotation"], ini=printer.slicer_ini)
+                if turned_brim is not None:
+                    turn["turned"]["brim"] = turned_brim
+        except Exception as exc:  # a report extra: never worth failing the print for
+            print(f"brim not checked: {exc}")
+    timings["brim"] = round(time.time() - t, 1)
+    t = time.time()
 
     floating = None
     if pieces is not None:
@@ -270,7 +507,7 @@ def print_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
                 {
                     "volumeCm3": p["volumeCm3"],
                     "gapMm": p["gapMm"],
-                    "centerMm": [round(float(v), 1) for v in (p["_center"] * s + shift) * unit_mm],
+                    "centerMm": [round(float(v), 1) for v in _moved(p["_center"] * s + shift, moved) * unit_mm],
                     "sizeMm": [round(float(v), 1) for v in p["_size"] * s * unit_mm],
                 }
                 for p in about
@@ -294,9 +531,32 @@ def print_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
         report["extraFiles"] = {"alternate": str(alt)}
     if solid:
         report["solid"] = solid
+    if thin is not None:
+        report["thinSpots"] = thin
+    if stood is not None:
+        report["stand"] = stood
+    if plate is not None:
+        report["plate"] = plate
+    if turn is not None:
+        report["printTurn"] = turn
+    if brim is not None:
+        report["brim"] = brim
+    report["printer"] = printer.name
+    if printer.nozzle_mm:
+        report["nozzleMm"] = printer.nozzle_mm
     if remesh:
         report["remesh"] = remesh
+    timings["export"] = round(time.time() - t, 1)
+    if fine:
+        report["fineDetail"] = fine
+    report["timings"] = timings
     return report
+
+
+def _moved(point, T):
+    import trimesh
+
+    return point if T is None else trimesh.transform_points(point[None], T)[0]
 
 
 def _joined(parts: dict[str, Any]):
@@ -1997,6 +2257,71 @@ def extra_key(output_key: str, name: str) -> str:
     return f"{output_key[:-4]}-{name}{ext}" if output_key.endswith(".glb") else f"{output_key}-{name}"
 
 
+class MemoryLimitError(RuntimeError):
+    """The model needs more memory than the worker has."""
+
+
+def _rss(pid: int) -> int:
+    """Resident memory of a process and its children, in bytes; 0 when it can't be read."""
+    try:
+        import psutil  # dev machines have it; the worker image may not
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            p = psutil.Process(pid)
+            return sum(q.memory_info().rss for q in [p, *p.children(recursive=True)])
+        except psutil.Error:
+            return 0
+    total, todo, page = 0, [pid], os.sysconf("SC_PAGE_SIZE")
+    while todo:  # Linux: /proc, with each thread's children
+        p = todo.pop()
+        try:
+            total += int(Path(f"/proc/{p}/statm").read_text().split()[1]) * page
+            for task in Path(f"/proc/{p}/task").iterdir():
+                todo += [int(c) for c in (task / "children").read_text().split()]
+        except (OSError, ValueError):
+            continue
+    return total
+
+
+def _child(operation: str, in_path: str, out_path: str, params: dict[str, Any], result: str) -> None:
+    """Runs in its own process: the tool, and its report as JSON for the parent."""
+    report = OPERATIONS[operation](Path(in_path), Path(out_path), params)
+    Path(result).write_text(json.dumps(report), encoding="utf-8")
+
+
+def _guarded(operation: str, in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str, Any]:
+    """The tool in a child process, its memory looked at every half second: past TOOLS_MEMORY_GB it is stopped
+    and MemoryLimitError raised, so the worker lives on instead of the container's limit killing it mid-job."""
+    import multiprocessing
+    import time
+
+    limit = TOOLS_MEMORY_GB * 2**30
+    result = out_path.with_suffix(".report.json")
+    proc = multiprocessing.get_context("spawn").Process(
+        target=_child, args=(operation, str(in_path), str(out_path), params, str(result)), daemon=True
+    )
+    proc.start()
+    peak = 0
+    try:
+        while proc.is_alive():
+            peak = max(peak, _rss(proc.pid))
+            if peak > limit:
+                proc.kill()
+                proc.join()
+                raise MemoryLimitError(f"needed more than {TOOLS_MEMORY_GB:g} GB")
+            time.sleep(0.5)
+        proc.join()
+        if proc.exitcode != 0 or not result.is_file():
+            raise RuntimeError(f"the tool stopped unexpectedly (exit {proc.exitcode})")
+        report = json.loads(result.read_text(encoding="utf-8"))
+        report.setdefault("timings", {})["peakGb"] = round(peak / 2**30, 2)
+        return report
+    finally:
+        result.unlink(missing_ok=True)
+
+
 def run_operation(operation: str, in_path: Path, params: dict[str, Any]) -> tuple[Path, dict[str, Any], dict[str, Path]]:
     """Run one tool; returns the output GLB path, its report, and any extra files by name (the caller
     uploads them next to the main one and deletes them)."""
@@ -2006,6 +2331,20 @@ def run_operation(operation: str, in_path: Path, params: dict[str, Any]) -> tupl
     fd, name = tempfile.mkstemp(suffix=".glb")
     os.close(fd)  # the tool writes it by name; an open handle would lock it on Windows
     out_path = Path(name)
-    report = fn(in_path, out_path, params or {})
+    params = params or {}
+    if operation not in GUARDED:
+        report = fn(in_path, out_path, params)
+    else:
+        try:
+            report = _guarded(operation, in_path, out_path, params)
+        except MemoryLimitError as first:
+            # Coarser merged detail (still under an FDM layer) cuts the triangles every later step pays for.
+            try:
+                report = _guarded(operation, in_path, out_path, {**params, "fineDetailMm": FINE_DETAIL_RETRY_MM})
+            except MemoryLimitError:
+                raise MemoryLimitError(
+                    f"This model is too detailed for the print tool (it {first}). Try a lower-detail version of it."
+                ) from None
+            report["steps"].insert(0, f"first try {first}: detail merged at {FINE_DETAIL_RETRY_MM:g} mm instead")
     extra = {name: Path(p) for name, p in (report.pop("extraFiles", None) or {}).items()}
     return out_path, report, extra
