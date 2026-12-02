@@ -26,6 +26,12 @@ from typing import Any
 
 RES = 384  # pixels per view side for a model seen at ordinary size; game_prep passes others by purpose
 NOTICE = 0.10  # colour difference (0..1) that stands out at a glance, after the blur
+# Rays a pixel side on the outlines in compare() (see _draw). With 3, on the 55 models of 2026-12-02, the numbers are
+# within 0.21 on average of all pixels drawn 3 x 3 (one ray: 1.6), and a piece of 1 % of the surface cut out is noticed
+# as often as with one ray (145 of 163 cuts): less noise, not a keener eye. 2 x 2 on all pixels left the pistol at 0.98
+# against 0.12. OFF (1) until game_prep's thresholds (okPct, bakeOkPct...) are set again by eye on these numbers: they all
+# come out lower, so the old thresholds would let the cut go too far.
+LOOK_SS = 1
 TEX = 512  # textures are compared at the size a 384 px view shows them; bigger views get bigger textures
 VIEWS = {  # where the camera looks from; the model is Y up
     "front": (0.0, 0.0, 1.0),
@@ -129,21 +135,38 @@ def _load(path: Path, tex: int = TEX) -> dict[str, Any]:
             "C": np.vstack(cols) if coloured else None}
 
 
-def _sample(img, uv):
-    """Nearest texel; trimesh's UV origin is bottom-left; textures repeat."""
+def _sample(img, uv, smooth: bool = False):
+    """Nearest texel, or with `smooth` the four nearest blended (bilinear, as a game engine filters a texture: with
+    one ray a pixel and nearest texels, a re-baked atlas and the original pick neighbouring texels and differ where
+    the eye sees the same paint: the pistol 0.93 % of its picture against 0.24 bilinear, 2026-12-02). trimesh's UV
+    origin is bottom-left; textures repeat."""
     import numpy as np
 
     h, w = img.shape[:2]
+    if smooth:
+        x, y = (uv[:, 0] % 1.0) * w - 0.5, (1 - uv[:, 1] % 1.0) * h - 0.5
+        x0, y0 = np.floor(x).astype(int), np.floor(y).astype(int)
+        fx, fy = (x - x0)[:, None], (y - y0)[:, None]
+        xa, xb = x0 % w, (x0 + 1) % w
+        ya, yb = y0.clip(0, h - 1), (y0 + 1).clip(0, h - 1)
+        return (img[ya, xa] * (1 - fx) * (1 - fy) + img[ya, xb] * fx * (1 - fy) + img[yb, xa] * (1 - fx) * fy + img[yb, xb] * fx * fy).astype(img.dtype)
     x = np.floor((uv[:, 0] % 1.0) * w).astype(int).clip(0, w - 1)
     y = np.floor((1 - uv[:, 1] % 1.0) * h).astype(int).clip(0, h - 1)
     return img[y, x]
 
 
-def _draw(m: dict[str, Any], centre, radius: float, view, res: int = RES, away: float = 0.0) -> tuple[Any, dict[str, Any]]:
+def _draw(m: dict[str, Any], centre, radius: float, view, res: int = RES, away: float = 0.0, ss: int = 1) -> tuple[Any, dict[str, Any]]:
     """One view: the outline and three pictures (everything, texture alone, light alone). The rays start `away` (at
-    least 2 * radius) in front of the centre: a close frame passes a distance outside the whole model."""
-    import igl.embree
+    least 2 * radius) in front of the centre: a close frame passes a distance outside the whole model.
+
+    ss > 1 draws as a game engine does: textures filtered (see _sample), and the outline smoothed by multisampling: a pixel on the outline (its centre ray and a
+    neighbour's disagree on meeting the model) or on an inner one (_inner_edges) is drawn again with ss x ss rays and averaged, every other pixel keeps
+    its one ray. The outline then comes back as coverage (0..1) instead of yes/no, and its pictures as the average
+    colour (black where no ray met the model). One ray a pixel flips whole pixels for an outline moved by a fraction of
+    one, which the eye doesn't see: the judge's "1 px rim" (2026-12-02: the pistol 2.18 with one ray, 0.12
+    with 3 x 3 on every pixel, 0.14 as drawn here)."""
     import numpy as np
+    from scipy import ndimage
 
     d = -np.asarray(view, float)
     d /= np.linalg.norm(d)
@@ -153,12 +176,78 @@ def _draw(m: dict[str, Any], centre, radius: float, view, res: int = RES, away: 
     up = np.cross(right, d)
     s = (np.arange(res) + 0.5) / res * 2 - 1
     xs, ys = np.meshgrid(s, -s)
-    origins = (centre - d * max(2 * radius, away) + (xs[..., None] * right + ys[..., None] * up) * radius).reshape(-1, 3)
+    start = centre - d * max(2 * radius, away)
+    origins = (start + (xs[..., None] * right + ys[..., None] * up) * radius).reshape(-1, 3)
     # Faces turned towards the view only, as a game engine and our viewer draw them: drawn from both sides, a wall
     # a cut moved behind its neighbour showed its back as a dark patch nobody sees (the chest's lid, 2026-11-09),
     # and the judges climbed the chest from 21k to 37k triangles for it.
     V, F = m["V"], m["F"]
     facing = np.flatnonzero(np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]]) @ d < 0)
+    seen, colours, depth = _shade(m, origins, d, up, right, facing, ss > 1)
+    pictures = {}
+    for key, colour in colours.items():
+        img = np.zeros((len(origins), 3), np.float32)
+        img[seen] = colour
+        pictures[key] = img.reshape(res, res, 3)
+    seen = seen.reshape(res, res)
+    if ss <= 1:
+        return seen, pictures
+    rim = ndimage.binary_dilation(seen, np.ones((3, 3), bool)) & ~ndimage.binary_erosion(seen, np.ones((3, 3), bool), border_value=1)
+    rim |= _inner_edges(seen, depth, d, right, up, 2.0 / res * radius)
+    row, col = np.nonzero(rim)
+    if not len(row):
+        return seen.astype(np.float32), pictures
+    step = 2.0 / res  # a pixel, in the view's -1..1
+    sub = ((np.arange(ss) + 0.5) / ss - 0.5) * step
+    ox = s[col][:, None] + np.tile(sub, ss)[None, :]          # ss x ss sub-rays a rim pixel, row by row
+    oy = -s[row][:, None] - np.repeat(sub, ss)[None, :]
+    sub_origins = (start + (ox[..., None] * right + oy[..., None] * up) * radius).reshape(-1, 3)
+    sub_seen, sub_colours, _ = _shade(m, sub_origins, d, up, right, facing, True)
+    k = ss * ss
+    coverage = seen.astype(np.float32)
+    coverage[row, col] = sub_seen.reshape(-1, k).mean(1)
+    for key, colour in sub_colours.items():
+        img = np.zeros((len(sub_origins), 3), np.float32)
+        img[sub_seen] = colour
+        pictures[key][row, col] = img.reshape(-1, k, 3).mean(1)
+    return coverage, pictures
+
+
+def _inner_edges(seen, depth, d, right, up, pixel: float):
+    """Pixels on an outline inside the picture: a part in front of another (a wing over the body), where one ray a pixel
+    flips whole pixels just as on the outer outline (the dragon kept 11.2 % against 9.8 with all pixels smoothed,
+    2026-12-02). Found as a game engine's edge pass finds them, by depth: from each pixel's hit and the plane of its face,
+    the depth the next pixel would have on the same surface; two neighbours that both miss the other's prediction by
+    more than a pixel's width are on two surfaces. depth: (distance along d, face normal) per pixel, None if not met."""
+    import numpy as np
+
+    res = seen.shape[0]
+    t = np.full((res, res), np.nan)
+    n = np.zeros((res, res, 3))
+    t[seen], n[seen] = depth
+    off = np.zeros_like(seen)
+    for dy, dx, step in ((0, 1, right), (1, 0, -up), (1, 1, right - up), (1, -1, -right - up)):
+        a = (slice(0, res - dy), slice(max(0, -dx), res - max(0, dx)))
+        b = (slice(dy, res), slice(max(0, dx), res - max(0, -dx)))
+        ta, tb, na, nb = t[a], t[b], n[a], n[b]
+        both = np.isfinite(ta) & np.isfinite(tb)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            # where the neighbour's ray meets this pixel's plane, and the other way round (rays move by step * pixel)
+            pa = ta - (na @ (step * pixel)) / (na @ d)
+            pb = tb + (nb @ (step * pixel)) / (nb @ d)
+            jump = both & ~(np.abs(tb - pa) <= pixel) & ~(np.abs(ta - pb) <= pixel)
+        off[a] |= jump
+        off[b] |= jump
+    return off
+
+
+def _shade(m: dict[str, Any], origins, d, up, right, facing, smooth: bool = False) -> tuple[Any, dict[str, Any], Any]:
+    """Rays from `origins` along d: which meet a face turned towards the view, the three colours where they do, and
+    with `smooth` (textures filtered, see _sample) the depth along d and the face's normal there (else None)."""
+    import igl.embree
+    import numpy as np
+
+    V, F = m["V"], m["F"]
     face = np.full(len(origins), -1, np.int64)
     if len(facing):
         hit = igl.embree.line_mesh_intersection(origins, np.repeat(d[None], len(origins), 0), V, F[facing])
@@ -183,16 +272,16 @@ def _draw(m: dict[str, Any], centre, radius: float, view, res: int = RES, away: 
             continue
         albedo[sel] = mat["factor"]
         if mat["glowFactor"].any():
-            glow[sel] = mat["glowFactor"] * (_sample(mat["glow"], uv[sel]) if mat["glow"] is not None else 1)
+            glow[sel] = mat["glowFactor"] * (_sample(mat["glow"], uv[sel], smooth) if mat["glow"] is not None else 1)
         if mat["base"] is not None:
-            albedo[sel] *= _sample(mat["base"], uv[sel])
+            albedo[sel] *= _sample(mat["base"], uv[sel], smooth)
         metal[sel], rough[sel] = mat["metal"], mat["rough"]
         if mat["mr"] is not None:
-            mr = _sample(mat["mr"], uv[sel])
+            mr = _sample(mat["mr"], uv[sel], smooth)
             rough[sel] *= mr[:, 1]
             metal[sel] *= mr[:, 2]
         if mat["normal"] is not None:
-            tn = _sample(mat["normal"], uv[sel]) * 2 - 1
+            tn = _sample(mat["normal"], uv[sel], smooth) * 2 - 1
             T, B, N0 = m["T"][f[sel]], m["B"][f[sel]], n[sel]
             T = T - N0 * (T * N0).sum(1, keepdims=True)
             T /= np.linalg.norm(T, axis=1, keepdims=True).clip(1e-12)
@@ -211,16 +300,16 @@ def _draw(m: dict[str, Any], centre, radius: float, view, res: int = RES, away: 
     f0 = 0.04 * (1 - metal[:, None]) + albedo * metal[:, None]
     shiny = f0 * sky * (0.25 + 0.75 * (1 - rough[:, None]) ** 2)
 
-    pictures = {}
-    for key, colour in (
-        ("look", (albedo * (1 - metal[:, None]) * lambert + shiny + glow).clip(0, 1)),
-        ("texture", (albedo + glow).clip(0, 1) if glow.any() else albedo),
-        ("light", np.repeat(lambert * 0.7, 3, 1)),
-    ):
-        img = np.zeros((len(origins), 3), np.float32)
-        img[seen] = colour
-        pictures[key] = img.reshape(res, res, 3)
-    return seen.reshape(res, res), pictures
+    depth = None
+    if smooth:
+        p = (V[corners] * w).sum(1)
+        e = np.cross(V[corners[:, 1]] - V[corners[:, 0]], V[corners[:, 2]] - V[corners[:, 0]])
+        depth = ((p - origins[seen]) @ d, e / np.linalg.norm(e, axis=1, keepdims=True).clip(1e-30))
+    return seen, {
+        "look": (albedo * (1 - metal[:, None]) * lambert + shiny + glow).clip(0, 1),
+        "texture": (albedo + glow).clip(0, 1) if glow.any() else albedo,
+        "light": np.repeat(lambert * 0.7, 3, 1),
+    }, depth
 
 
 DRAW_THREADS = 8
@@ -391,37 +480,46 @@ def _sharpness(img):
     return np.hypot(ndimage.sobel(g, 0), ndimage.sobel(g, 1)) / 8
 
 
-def compare(original: Path, result: Path, shift, preview: Path | None = None, res: int = RES) -> dict[str, Any]:
+def compare(original: Path, result: Path, shift, preview: Path | None = None, res: int = RES, ss: int | None = None) -> dict[str, Any]:
     """The look numbers (in %), and a picture original | result | difference per view when `preview`
-    is given. `shift` is how far game.mjs moved the result; it is moved back over the original."""
+    is given. `shift` is how far game.mjs moved the result; it is moved back over the original. ss: rays a pixel
+    side on the outline (LOOK_SS when None); with more than one the outline counts by how much of a pixel differs."""
     import numpy as np
     from scipy import ndimage
 
     tex = TEX if res <= RES else 2 * TEX  # the blur that judges "at a glance" stays 5 screen pixels at any size
+    ss = LOOK_SS if ss is None else ss
     views = _LOOK_ORIGINAL.setdefault(_file_key(Path(original)), {})
-    if res not in views:
+    if (res, ss) not in views:
         a = _load(Path(original), tex)
         lo, hi = a["V"].min(0), a["V"].max(0)
         centre, radius = (lo + hi) / 2, float(np.linalg.norm(hi - lo)) / 2 * 1.05
-        views[res] = centre, radius, {name: _draw(a, centre, radius, view, res) for name, view in VIEWS.items()}
+        views[(res, ss)] = centre, radius, {name: _draw(a, centre, radius, view, res, 0.0, ss) for name, view in VIEWS.items()}
         del a
-    centre, radius, drawn_views = views[res]
+    centre, radius, drawn_views = views[(res, ss)]
     b = _load(Path(result), tex)
     b["V"] = b["V"] - np.asarray(shift, float)
     per_view, rows = {}, []
-    drawn_b = _draw_all(b, [(centre, radius, view, res) for view in VIEWS.values()])
+    drawn_b = _draw_all(b, [(centre, radius, view, res, 0.0, ss) for view in VIEWS.values()])
     for (name, view), (mb, pb) in zip(VIEWS.items(), drawn_b):
         ma, pa = drawn_views[name]
-        both, union = ma & mb, ma | mb
+        if ss > 1:  # coverage: "both" is fully covered in both, the outline counts by how much of a pixel differs
+            off = np.abs(ma - mb)
+            both, union = (ma == 1) & (mb == 1), (ma > 0) | (mb > 0)
+            glance = np.maximum(off, np.abs(pa["look"] - pb["look"]).mean(-1))
+            outline = float(off.sum() / max(union.sum(), 1))
+        else:
+            both, union = ma & mb, ma | mb
+            glance = np.where(ma ^ mb, 1.0, np.abs(pa["look"] - pb["look"]).mean(-1))
+            outline = float((ma ^ mb).sum() / max(union.sum(), 1))
         diff = {k: float(np.abs(pa[k] - pb[k]).mean(-1)[both].mean()) if both.any() else 0.0 for k in pa}
-        glance = np.where(ma ^ mb, 1.0, np.abs(pa["look"] - pb["look"]).mean(-1))
         glance = ndimage.uniform_filter(glance, 5)
         # Creases the original hasn't: light that turns sharply on the result where the original's is smooth
         # (its sharpness spread over 5 px, so a crease moved by a pixel or two is the same crease).
         inner = ndimage.binary_erosion(both, iterations=2)
         new = ndimage.uniform_filter(_sharpness(pb["light"]), 3) - ndimage.maximum_filter(_sharpness(pa["light"]), 5)
         per_view[name] = {
-            "silhouette": float((ma ^ mb).sum() / max(union.sum(), 1)),
+            "silhouette": outline,
             "noticeable": float((glance[union] > NOTICE).mean()) if union.any() else 0.0,
             "crease": float((new[inner] > CREASE).mean()) if inner.any() else 0.0,
             **diff,
