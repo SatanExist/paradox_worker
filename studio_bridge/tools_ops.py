@@ -1310,6 +1310,22 @@ def _without_skin(path: Path) -> Path:
     return Path(name)
 
 
+def _both_sides(path: Path) -> Path:
+    """A copy of the model for Blender where a triangle lying on another one's three vertices has vertices of its own, or
+    Blender drops one of the two (tools_node/pairs.mjs); the file itself when it has none."""
+    fd, name = tempfile.mkstemp(suffix=".glb")
+    os.close(fd)
+    out = Path(name)
+    done = subprocess.run([shutil.which("node") or "node", str(TOOLS_NODE / "pairs.mjs"), str(path), str(out)],
+                          capture_output=True, text=True, timeout=600)
+    if done.returncode == 0 and out.stat().st_size:
+        return out
+    out.unlink(missing_ok=True)
+    if done.returncode != 0:
+        raise RuntimeError(f"could not ready the model for the bake: {done.stderr.strip()[-300:]}")
+    return path
+
+
 class _BakeTooLong(RuntimeError):
     """A bake ran out of its time: a bigger budget won't do better, and neither will the same one again."""
 
@@ -1323,8 +1339,9 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     `high`: the original already unpacked, when the caller bakes several times. `quick`: for the budget search,
     the normal map without its doubled size: the look reads the same (mech 6.13, knight 0.68 and 0.69, pistol 1.09),
     for less time and memory. The kept bake (not `quick`) first turns the cut's diagonals to lie on the original
-    better (game_turn), then smooths steps the original has not got, thin dark lines (game_steps). The search's
-    quick bakes skip both, so the budget picks stay as they were. `fill`: paint the empty texture between islands
+    better (game_turn), then smooths steps the original has not got, thin dark lines (game_steps), keeps both
+    faces of parts cut flat (_both_sides) and bakes again what met the back of a sheet (bake.py, backs). The search's
+    quick bakes skip all four, so their numbers stay as they were. `fill`: paint the empty texture between islands
     too (bake.py), for the far LOD levels' small textures. `height`: also a height map for parallax (bake.py), returned
     as info["height"] with its file ("path", the caller's to keep or delete) and the depth Godot's parallax wants."""
     turned = steps = None
@@ -1342,10 +1359,14 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     os.close(fd)
     baked = Path(name)
     heavy_copy, light_copy = _without_skin(plain), _without_skin(out_path)
+    both = light_copy
+    heavy_both = heavy_copy
     try:
+        if not quick:
+            both, heavy_both = _both_sides(light_copy), _both_sides(heavy_copy)
         done = subprocess.run(
             [_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--",
-             str(heavy_copy), str(light_copy), str(work), json.dumps({"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": not _has_colour(_glb_json(in_path)), **({"normalSuper": 1} if quick else {}), **({"fill": True} if fill else {}), **({"height": True} if height else {})})],
+             str(heavy_both), str(both), str(work), json.dumps({"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": not _has_colour(_glb_json(in_path)), **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}), **({"height": True} if height else {})})],
             capture_output=True,
             text=True,
             timeout=900,
@@ -1388,7 +1409,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
         raise RuntimeError(f"could not bake the textures: {type(exc).__name__}") from exc
     finally:
         shutil.rmtree(work, ignore_errors=True)
-        for path in {baked, plain, heavy_copy, light_copy} - {in_path, high, out_path}:
+        for path in {baked, plain, heavy_copy, light_copy, both, heavy_both} - {in_path, high, out_path}:
             try:
                 path.unlink(missing_ok=True)
             except OSError:

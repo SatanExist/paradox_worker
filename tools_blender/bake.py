@@ -624,6 +624,41 @@ timings["normal"] = round(time.time() - t, 1)
 missed_first = missed_left = 0
 
 
+# A ray can meet the back of a sheet: where the cut lies deeper than REACH under the original's outer sheet, the ray
+# starts between the outer and the inner one and goes into the inner one from behind. Nothing seen from outside is
+# there, and it drew round dark patches (the knight's back, the chest's spikes, 2026-12-02): the TILT cap below only
+# bends what came back. Such a texel counts as missed, as bakers do it (Substance's Ignore Backface): it is baked again
+# with the longer rays, and taken only where those meet a front. In the normal map the islands' edges and margins
+# count too, or the patch may stay as a thin line along a seam; not in the colour maps, where longer rays met other
+# parts there (the mech at 20k close up 1.55 -> 1.72 %, 1.58 so). A real fold, turned over for the longer rays as well, stays for TILT.
+# Texels left flat (misses, below) come out of the same pass: a second one took the knight 19 s more.
+behind = longer = None
+behind_first = behind_left = 0
+if PARAMS.get("backs"):
+    t = time.time()
+    side = maps["normal"].size[0] // BAKE
+    first = rgba(maps["normal"]).copy()
+    back = first[..., 2] < 0.5
+    missed = back.reshape(BAKE, side, BAKE, side).any(axis=(1, 3))
+    behind_first = int(missed.sum())
+    if not NORMAL_ONLY:
+        flat = (np.abs(first[..., :3] - (0.5, 0.5, 1.0)) < 0.6 / 255).all(-1)
+        missed |= covered(BAKE) & flat.reshape(BAKE, side, BAKE, side).any(axis=(1, 3))
+    if behind_first:
+        scene.cycles.samples = NORMAL_SAMPLES
+        again_longer("normal", maps["normal"], bake_normal)
+        scene.cycles.samples = SAMPLES
+        longer = rgba(maps["normal"]).copy()
+        met = back & (longer[..., 2] > 0.5) & ~(np.abs(longer[..., :3] - (0.5, 0.5, 1.0)) < 0.6 / 255).all(-1)
+        first[met] = longer[met]
+        maps["normal"].pixels.foreach_set(first.ravel())
+        behind = met.reshape(BAKE, side, BAKE, side).any(axis=(1, 3))
+        behind &= covered(BAKE)
+        behind_left = int((back & ~met).reshape(BAKE, side, BAKE, side).any(axis=(1, 3)).sum())
+    missed = None
+    timings["normalBehind"] = round(time.time() - t, 1)
+
+
 def misses():
     """Texels (at the base size) flat in the normal map and 0 in roughness."""
     n = rgba(maps["normal"])[..., :3]
@@ -640,16 +675,24 @@ if not NORMAL_ONLY:
     undo = shine_packed()
     maps["metallicRoughness"] = image("metallicRoughness", False)
     run("EMIT", maps["metallicRoughness"])
-    missed = misses()
+    missed = empty = misses()
     missed_first = int(missed.sum())
+    if behind is not None:
+        missed = missed | behind  # the other maps read the back there too
     again_longer("metallicRoughness", maps["metallicRoughness"], lambda img, need: run("EMIT", img))
     unshine(undo)
     timings["metallicRoughness"] = round(time.time() - t, 1)
     t = time.time()
     scene.cycles.samples = NORMAL_SAMPLES
-    again_longer("normal", maps["normal"], bake_normal)
+    if longer is None:
+        again_longer("normal", maps["normal"], bake_normal)
+    elif empty.any():
+        where = np.repeat(np.repeat(empty, side, axis=0), side, axis=1)
+        first = rgba(maps["normal"]).copy()
+        first[where] = longer[where]
+        maps["normal"].pixels.foreach_set(first.ravel())
     scene.cycles.samples = SAMPLES
-    missed_left = int((missed & misses()).sum())
+    missed_left = int((empty & misses()).sum())
     timings["normalLonger"] = round(time.time() - t, 1)
 
 # Its own glow before shine() below rewires the emission to bake the other maps.
@@ -871,4 +914,4 @@ for o in low:
 np.vstack(corners).tofile(os.path.join(OUT, "corners.f32"))
 with open(os.path.join(OUT, "corners.json"), "w") as fh:
     json.dump(meshes, fh)
-print(json.dumps({"bake": {"size": SIZE, "normalOnly": NORMAL_ONLY, "supersample": SUPER, "samples": SAMPLES, "reachPct": REACH * 100, "overlappedFaces": overlapped, "missedTexels": [missed_first, missed_left], "steepPct": round(100 * float(steep.mean()), 3) if steep.size else 0.0, "seconds": round(time.time() - t0, 1), "passes": timings, **({"height": height} if height else {})}}))
+print(json.dumps({"bake": {"size": SIZE, "normalOnly": NORMAL_ONLY, "supersample": SUPER, "samples": SAMPLES, "reachPct": REACH * 100, "overlappedFaces": overlapped, "missedTexels": [missed_first, missed_left], "behindTexels": [behind_first, behind_left], "steepPct": round(100 * float(steep.mean()), 3) if steep.size else 0.0, "seconds": round(time.time() - t0, 1), "passes": timings, **({"height": height} if height else {})}}))

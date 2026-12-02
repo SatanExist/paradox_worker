@@ -57,22 +57,27 @@ function bakedTriangles(axes) {
   return { at, cells };
 }
 
-// A needle's two near corners both fall within reach of one baked corner, so each point is given its own.
-const ORDERS = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+// A needle's two near corners both fall within reach of one baked corner, so each point is given its own. The
+// first three orders keep the way the triangle faces, the last three turn it over.
+const ORDERS = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1], [1, 0, 2], [2, 1, 0]];
 
-/** The baked triangle over these three points, and which of its corners each point is; null if none. */
+/** The baked triangle over these three points, and which of its corners each point is; null if none. A thin part cut
+ * flat is two triangles on the same three points, facing apart: the one facing the same way is taken, or it would get
+ * the other side's normals and texture (pairs.mjs keeps both through Blender). */
 function findTriangle(found, points) {
   const close = (corner, p) => Math.abs(found.at[corner * 3] - p[0]) + Math.abs(found.at[corner * 3 + 1] - p[1]) + Math.abs(found.at[corner * 3 + 2] - p[2]) <= 3 * GRID;
+  let turned = null;
   for (const p0 of points) {
     const [i, j, k] = p0.map((v) => Math.round(v / GRID));
     for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let d = -1; d <= 1; d++) {
       for (const t of found.cells.get(`${i + a},${j + b},${k + d}`) ?? []) {
-        const which = ORDERS.find((order) => order.every((q, n) => close(3 * t + q, points[n])));
-        if (which) return { t, which };
+        const way = ORDERS.findIndex((order) => order.every((q, n) => close(3 * t + q, points[n])));
+        if (way >= 0 && way < 3) return { t, which: ORDERS[way] };
+        if (way >= 3) turned ??= { t, which: ORDERS[way] };
       }
     }
   }
-  return null;
+  return turned;
 }
 
 const place = (() => {
