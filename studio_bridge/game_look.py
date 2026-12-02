@@ -26,9 +26,9 @@ from typing import Any
 
 RES = 384  # pixels per view side for a model seen at ordinary size; game_prep passes others by purpose
 NOTICE = 0.10  # colour difference (0..1) that stands out at a glance, after the blur
-# Rays a pixel side on the outlines in compare() (see _draw). With 3, on the 55 models of 2026-12-02, the numbers are
-# within 0.21 on average of all pixels drawn 3 x 3 (one ray: 1.6), and a piece of 1 % of the surface cut out is noticed
-# as often as with one ray (145 of 163 cuts): less noise, not a keener eye. 2 x 2 on all pixels left the pistol at 0.98
+# Rays a pixel side on the outlines in compare() (see _draw). With 3, on the 52 models of 2026-12-02, the numbers are
+# within 0.22 on average of all pixels drawn 3 x 3 (one ray: 1.6), and a piece of 1 % of the surface cut out is noticed
+# as often as with one ray (136 of 154 cuts): less noise, not a keener eye. 2 x 2 on all pixels left the pistol at 0.98
 # against 0.12. OFF (1) until game_prep's thresholds (okPct, bakeOkPct...) are set again by eye on these numbers: they all
 # come out lower, so the old thresholds would let the cut go too far.
 LOOK_SS = 1
