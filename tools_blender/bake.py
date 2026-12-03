@@ -9,6 +9,10 @@ normals into <out dir>, for tools_node/graft.mjs to put into the light model. Sa
 give the same pixels: Cycles on the CPU with a fixed seed and sample count, and the normal map turned into
 tangent space against tools_node/tangents.mjs (node on the PATH; "tangents" in the settings says where it is).
 Prints a JSON line on stdout.
+
+With "unwrapOnly" it stops before the rays: the heavy model isn't read, and the light one's corners with their new UVs go to
+<out dir> for tools_node/bake.mjs, which bakes the kept models many times faster (2026-12-03). What bake.mjs doesn't do
+(the height map, the budget search's quick bakes, the materials in tools_ops._blender_bakes) is baked here.
 """
 
 import json
@@ -34,6 +38,7 @@ SIZE = int(PARAMS.get("size", 2048))
 # A model coloured by its materials alone, no textures: only the normal map is baked, the materials stay.
 # Baked into one atlas, BrainStem's 59 flat colours came out 86% of the picture off.
 NORMAL_ONLY = bool(PARAMS.get("normalOnly"))
+UNWRAP_ONLY = bool(PARAMS.get("unwrapOnly"))
 # Rays per texel for the colour, metal-roughness and glow maps (EMIT passes: no light, only the heavy
 # surface's own texture read where the ray lands). 8 only spread each texel's ray over its own small square,
 # a little smoothing the texture already has: at 1 the colour came out 49 dB off 8 (mean 0.35/255), metal-
@@ -85,7 +90,7 @@ def imported(path):
             and not o.hide_render and not any(c.hide_render for c in o.users_collection)]
 
 
-high = imported(HIGH)
+high = [] if UNWRAP_ONLY else imported(HIGH)
 
 
 def spec_default_material(objects, path):
@@ -106,7 +111,8 @@ def spec_default_material(objects, path):
                         node.inputs["Roughness"].default_value = 1.0
 
 
-spec_default_material(high, HIGH)
+if not UNWRAP_ONLY:
+    spec_default_material(high, HIGH)
 # game.mjs stood the light one on the floor: move the heavy one the same way (glTF's Y up is Blender's Z).
 sx, sy, sz = PARAMS.get("shift", [0, 0, 0])
 for o in bpy.data.objects:
@@ -114,7 +120,7 @@ for o in bpy.data.objects:
         o.location += Vector((sx, -sz, sy))
 bpy.context.view_layer.update()
 low = imported(LOW)
-if not high or not low:
+if not low or not (high or UNWRAP_ONLY):
     raise SystemExit("no meshes to bake")
 
 # Morphing models are baked as they stand at rest, shape keys off. Rigged ones come here without their skin (tools_ops._without_skin).
@@ -124,7 +130,7 @@ for o in high + low:
 bpy.context.view_layer.update()
 
 corners = [o.matrix_world @ Vector(c) for o in high for c in o.bound_box]
-extent = max(max(c[i] for c in corners) - min(c[i] for c in corners) for i in range(3)) or 1.0
+extent = max(max(c[i] for c in corners) - min(c[i] for c in corners) for i in range(3)) or 1.0 if corners else 1.0
 
 scene = bpy.context.scene
 scene.render.engine = "CYCLES"
@@ -267,6 +273,57 @@ for o in low:
         "vector", np.tile(np.eye(3, dtype=np.float32), (len(mesh.polygons), 1)).ravel())
     triangles_before += len(mesh.polygons)
 corner_normals, corner_tangents = np.vstack(corner_normals), np.vstack(corner_tangents)
+
+
+def write_corners():
+    """For every light mesh, each triangle corner as Blender holds it: position, normal (the smooth ones the normal map is
+    baked against) and new UV. tools_node/graft.mjs puts them into the light model itself; exporting from Blender instead
+    redid rigs: CesiumMan stood 57% off."""
+    meshes, corners = [], []
+    for o in low:
+        mesh = o.data
+        if any(len(poly.vertices) != 3 for poly in mesh.polygons):
+            raise SystemExit("the light model came in with faces that aren't triangles")
+        n = len(mesh.loops)
+        co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", co)
+        loop_vertex = np.empty(n, dtype=np.int64)
+        mesh.loops.foreach_get("vertex_index", loop_vertex)
+        normals = np.empty(n * 3, dtype=np.float32)
+        mesh.corner_normals.foreach_get("vector", normals)
+        uv = np.empty(n * 2, dtype=np.float32)
+        mesh.uv_layers.active.data.foreach_get("uv", uv)
+        corners.append(np.hstack([co.reshape(-1, 3)[loop_vertex], normals.reshape(-1, 3), uv.reshape(-1, 2)]).astype(np.float32))
+        meshes.append({"name": mesh.name, "corners": n})
+    np.vstack(corners).tofile(os.path.join(OUT, "corners.f32"))
+    with open(os.path.join(OUT, "corners.json"), "w") as fh:
+        json.dump(meshes, fh)
+    return corners
+
+
+if UNWRAP_ONLY:
+    rows, at = [], 0
+    for o, corner in zip(low, write_corners()):
+        n = len(corner)
+        loop_vertex = np.empty(n, dtype=np.int64)
+        o.data.loops.foreach_get("vertex_index", loop_vertex)
+        smooth = np.empty(len(o.data.vertices) * 3, dtype=np.float32)
+        o.data.vertex_normals.foreach_get("vector", smooth)  # Blender's bake sends its rays along these, across sharp edges too
+        m = np.array(o.matrix_world)
+        turned = np.linalg.inv(m[:3, :3]).T  # for normals
+        unit = lambda v: v / np.linalg.norm(v, axis=1, keepdims=True).clip(1e-20)
+        normals, tangent = corner_normals[at:at + n], corner_tangents[at:at + n]
+        if not np.array_equal(m[:3, :3], np.eye(3)):
+            normals = unit(normals @ turned.T)
+            tangent = np.hstack([unit(tangent[:, :3] @ m[:3, :3].T), tangent[:, 3:] * np.sign(np.linalg.det(m[:3, :3]))])
+        rows.append(np.hstack([corner[:, :3] @ m[:3, :3].T + m[:3, 3], unit(smooth.reshape(-1, 3)[loop_vertex] @ turned.T),
+                               normals, tangent, corner[:, 6:8]]).astype(np.float32))
+        at += n
+    np.vstack(rows).tofile(os.path.join(OUT, "light.f32"))
+    with open(os.path.join(OUT, "light.json"), "w") as fh:
+        json.dump({"margin": MARGIN, "reach": REACH, "overlapped": overlapped}, fh)
+    print(json.dumps({"unwrap": {"seconds": round(time.time() - t0, 1)}}))
+    sys.exit(0)
 
 
 def image(name, colour, size=None):
@@ -1035,9 +1092,6 @@ for img in maps.values():
         img.scale(SIZE, SIZE)
 
 
-# Out go the baked maps and, for every light mesh, each triangle corner as Blender holds it: position,
-# normal (the smooth ones the normal map was baked against) and new UV. tools_node/graft.mjs puts them
-# into the light model itself; exporting from Blender instead redid rigs: CesiumMan stood 57% off.
 for name in ("normal",) if NORMAL_ONLY else ("baseColor", "metallicRoughness", "normal", *(("emissive",) if "emissive" in maps else ())):
     img = maps[name]
     img.filepath_raw = os.path.join(OUT, name + ".png")
@@ -1045,24 +1099,5 @@ for name in ("normal",) if NORMAL_ONLY else ("baseColor", "metallicRoughness", "
     img.save()
 if height:
     png16(os.path.join(OUT, "height.png"), rgba(height.pop("image"))[..., 0])
-meshes = []
-corners = []
-for o in low:
-    mesh = o.data
-    if any(len(poly.vertices) != 3 for poly in mesh.polygons):
-        raise SystemExit("the light model came in with faces that aren't triangles")
-    n = len(mesh.loops)
-    co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
-    mesh.vertices.foreach_get("co", co)
-    loop_vertex = np.empty(n, dtype=np.int64)
-    mesh.loops.foreach_get("vertex_index", loop_vertex)
-    normals = np.empty(n * 3, dtype=np.float32)
-    mesh.corner_normals.foreach_get("vector", normals)
-    uv = np.empty(n * 2, dtype=np.float32)
-    mesh.uv_layers.active.data.foreach_get("uv", uv)
-    corners.append(np.hstack([co.reshape(-1, 3)[loop_vertex], normals.reshape(-1, 3), uv.reshape(-1, 2)]).astype(np.float32))
-    meshes.append({"name": mesh.name, "corners": n})
-np.vstack(corners).tofile(os.path.join(OUT, "corners.f32"))
-with open(os.path.join(OUT, "corners.json"), "w") as fh:
-    json.dump(meshes, fh)
+write_corners()
 print(json.dumps({"bake": {"size": SIZE, "normalOnly": NORMAL_ONLY, "supersample": SUPER, "samples": SAMPLES, "reachPct": REACH * 100, "overlappedFaces": overlapped, "missedTexels": [missed_first, missed_left], **({"farTexels": [[k, int(m.sum())] for k, m in rungs]} if rungs else {}), "behindTexels": [behind_first, behind_left], "steepPct": round(100 * float(steep.mean()), 3) if steep.size else 0.0, "seconds": round(time.time() - t0, 1), "passes": timings, **({"height": height} if height else {})}}))

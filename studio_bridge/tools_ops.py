@@ -35,6 +35,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1331,6 +1332,31 @@ class _BakeTooLong(RuntimeError):
     """A bake ran out of its time: a bigger budget won't do better, and neither will the same one again."""
 
 
+# Material extensions that change nothing in the maps baked (base colour, roughness, metalness, glow, normals).
+BAKE_PLAIN_EXTENSIONS = {"KHR_materials_specular", "KHR_materials_ior"}
+
+
+def _blender_bakes(meta: dict[str, Any], normal_only: bool) -> str | None:
+    """What of this model tools_node/bake.mjs can't read and Blender's importer can, so Blender bakes it; None: nothing."""
+    if any(p.get("mode", 4) != 4 for m in meta.get("meshes", []) for p in m.get("primitives", [])):
+        return "strips, fans, lines or points"
+    if any("EXT_mesh_gpu_instancing" in n.get("extensions", {}) for n in meta.get("nodes", [])):
+        return "instances"
+    if normal_only and not meta.get("textures"):
+        return None  # its materials stay as they are
+    if any(set(t.get("extensions", {})) - {"EXT_texture_webp"} for t in meta.get("textures", [])):
+        return "a texture format"
+    for m in meta.get("materials", []):
+        odd = set(m.get("extensions", {})) - BAKE_PLAIN_EXTENSIONS
+        if odd:
+            return ", ".join(sorted(odd))
+        pbr = m.get("pbrMetallicRoughness", {})
+        for t in (pbr.get("baseColorTexture"), pbr.get("metallicRoughnessTexture"), m.get("normalTexture"), m.get("emissiveTexture")):
+            if t and (t.get("texCoord") or t.get("extensions")):
+                return "a second set of UVs or a texture transform"
+    return None
+
+
 def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Path | None = None, quick: bool = False,
           fill: bool = False, height: bool = False, far: float = 0.0) -> dict[str, Any]:
     """Bake the original's look onto the cut in place: Blender (tools_blender/bake.py) makes new UVs and
@@ -1346,7 +1372,8 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     too (bake.py), for the far LOD levels' small textures. `height`: also a height map for parallax (bake.py), returned
     as info["height"] with its file ("path", the caller's to keep or delete) and the depth Godot's parallax wants.
     `far`: how far the cut stands off the original at most, as a share of its size: holes the rays left empty are baked
-    again with longer ones, up to that (bake.py, far)."""
+    again with longer ones, up to that (bake.py, far). The kept bake's rays are cast by tools_node/bake.mjs, Blender only
+    unwraps; the height map, the quick bakes and what _blender_bakes names are Blender's whole."""
     turned = steps = None
     if not quick:
         from studio_bridge.game_steps import load_original, smooth_steps
@@ -1367,17 +1394,24 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     try:
         if not quick:
             both, heavy_both = _both_sides(light_copy, sheets=True), _both_sides(heavy_copy)
-        done = subprocess.run(
-            [_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--",
-             str(heavy_both), str(both), str(work), json.dumps({"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": not _has_colour(_glb_json(in_path)), **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}), **({"height": True} if height else {}), **({"far": far} if far and not quick else {})})],
-            capture_output=True,
-            text=True,
-            timeout=900,
-        )
-        lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
-        if done.returncode != 0 or not lines:
-            raise RuntimeError(f"could not bake the textures: {(done.stderr or done.stdout).strip()[-300:]}")
+        normal_only = not _has_colour(_glb_json(in_path))
+        own = not quick and not height and _blender_bakes(_glb_json(heavy_both), normal_only) is None
+        settings = {"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": normal_only,
+                    **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}),
+                    **({"height": True} if height else {}), **({"far": far} if far and not quick else {}), **({"unwrapOnly": True} if own else {})}
+        files = [str(heavy_both), str(both), str(work)]
+        commands = [[_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--", *files, json.dumps(settings)]]
+        if own:
+            commands.append([shutil.which("node") or "node", str(TOOLS_NODE / "bake.mjs"), files[0], files[2], json.dumps(settings)])
+        started = time.monotonic()
+        for command in commands:
+            done = subprocess.run(command, capture_output=True, text=True, timeout=max(1, 900 - (time.monotonic() - started)))
+            lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
+            if done.returncode != 0 or not lines:
+                raise RuntimeError(f"could not bake the textures: {(done.stderr or done.stdout).strip()[-300:]}")
         info = json.loads(lines[-1])["bake"]
+        if own:
+            info["seconds"] = round(time.monotonic() - started, 1)  # with the unwrap
         grafted = subprocess.run(
             [shutil.which("node") or "node", str(TOOLS_NODE / "graft.mjs"), str(out_path), str(work), str(baked)],
             capture_output=True,
@@ -2111,10 +2145,10 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
                          if height else "no height map: nothing of the original lies under the light surface")
         steps.append(f"normal map baked from the original onto new UVs, the model's own colours kept ({baked['seconds']:g} s)" if baked.get("normalOnly")
                      else f"textures baked from the original onto new UVs: colour, roughness, metalness, normal map"
-                          f"{', glow' if 'emissive' in baked.get('passes', {}) else ''} ({baked['seconds']:g} s)")
+                          f"{', glow' if baked.get('glow') or 'emissive' in baked.get('passes', {}) else ''} ({baked['seconds']:g} s)")
         missed = baked.get("missedTexels") or [0, 0]
         if missed[0]:
-            steps.append(f"bake rays missed {missed[0]} texels: those baked again with longer rays, {missed[1]} still empty")
+            steps.append(f"bake rays missed {missed[0]} texels: those baked again with longer rays, {missed[1]} still met nothing")
         if baked.get("diagonalsTurned") or baked.get("stepsSmoothed"):
             steps.append(f"before baking: {baked.get('diagonalsTurned', 0)} diagonals turned to lie on the original better, "
                          f"{baked.get('stepsSmoothed', 0)} corners moved off sharp steps the original hasn't got")
