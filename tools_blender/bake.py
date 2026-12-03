@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import bmesh
 import bpy
@@ -367,22 +368,36 @@ def to_tangent(normal, where):
     # A texel whose ray met nothing Blender leaves out of the bake for its margin to fill from the neighbours (here in
     # object space, before the turn); left out of that too, it stays flat, as Blender clears a normal map.
     use = on & (normal[..., 3] > 0.5)
-    first = 3 * (triangle[use] - 1)
-    w0, w1 = where[..., 0][use].astype(np.float64), where[..., 1][use].astype(np.float64)
+    # A piece of the texels at a time, on several threads: the same numbers, and they fit the processor's cache.
+    texels = np.flatnonzero(use)
+    flat_out, flat_triangle = out.reshape(-1, 4), triangle.ravel()
+    flat_normal, flat_where = normal.reshape(-1, normal.shape[-1]), where.reshape(-1, where.shape[-1])
+
+    def piece(at):
+        flat_out[at, :3] = turned_normals(flat_normal[at], flat_where[at], flat_triangle[at])
+
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        list(pool.map(piece, [texels[k:k + 65536] for k in range(0, len(texels), 65536)]))
+    return out
+
+
+def turned_normals(normal, where, triangle):
+    """to_tangent's numbers for a list of texels."""
+    first = 3 * (triangle - 1)
+    w0, w1 = where[:, 0].astype(np.float64), where[:, 1].astype(np.float64)
     w = np.stack([w0, w1, 1.0 - w0 - w1], -1)[..., None]
     corners = first[:, None] + np.arange(3)
     nn = (w * corner_normals[corners]).sum(1)
     tt = (w * corner_tangents[corners][..., :3]).sum(1)
     sign = np.where((w[..., 0] * corner_tangents[corners][..., 3]).sum(1) < 0, -1.0, 1.0)
     bb = np.cross(nn, tt) * sign[:, None]
-    g = normal[use][:, :3].astype(np.float64) * 2.0 - 1.0
+    g = normal[:, :3].astype(np.float64) * 2.0 - 1.0
     # tangent * x + bitangent * y + normal * z = g, solved by the adjugate: the inverse's rows are bitangent x normal,
     # normal x tangent and tangent x bitangent over the determinant (only its sign matters, normalised after).
     v = np.stack([(np.cross(bb, nn) * g).sum(-1), (np.cross(nn, tt) * g).sum(-1), (np.cross(tt, bb) * g).sum(-1)], -1)
     v *= np.sign((tt * np.cross(bb, nn)).sum(-1))[:, None]
     v /= np.linalg.norm(v, axis=-1, keepdims=True)
-    out[use, :3] = (v * 0.5 + 0.5 + 1e-5).astype(np.float32)
-    return out
+    return (v * 0.5 + 0.5 + 1e-5).astype(np.float32)
 
 
 def bake_normal(img, need=None):
@@ -615,6 +630,134 @@ def again_longer(name, img, bake_it):
     bpy.data.images.remove(longer)
 
 
+# A cut to a few hundred triangles stands off the original by more than the longer rays reach: those texels stayed
+# empty, black in colour and 0 in roughness, so the barrel at 500 triangles showed black holes and glossy "metal" patches
+# (2026-12-02). "far" is how far the cut stands off the original at most, measured (share of the size): the holes are
+# baked again with rays twice as long each time, up to that and no further, so a ray does not look past what the cut can
+# have moved. Texels next to a met one (islands' edges) take its value, as a baker's dilation does. Barrel at 100:
+# 24.40 -> 10.83 % noticeable, at 500 3.72 -> 3.38; nothing empty (chest, pump at 5k), the same bytes. The budget
+# search's quick bakes go without, so its numbers stay (2026-12-03).
+FAR = float(PARAMS.get("far") or 0)
+rungs, whole_cover, met_first, met_long = [], None, None, None
+
+
+def hits(reach, need=None):
+    """Texels whose ray meets the heavy model within reach (no margin); need: only the faces over those are asked."""
+    global missed
+    img = float_image("hits", BAKE)
+    set_reach(reach)
+    scene.cycles.samples = NORMAL_SAMPLES
+    keep, missed = missed, need
+    if need is not None:
+        set_aside()
+    try:
+        run("POSITION", img, margin=0)
+    finally:
+        if need is not None:
+            back_from_aside()
+        missed = keep
+        set_reach(REACH)
+        scene.cycles.samples = SAMPLES
+    a = rgba(img)[..., 3] > 0.5
+    bpy.data.images.remove(img)
+    return a & (whole_cover if need is None else need)
+
+
+def plan_far(taken):
+    """Islands' own texels no ray met: near a met one (the edges) they take its value, as Blender's margin does; real
+    holes are asked again with longer and longer rays."""
+    global whole_cover, met_first, met_long
+    img = float_image("cover", BAKE)
+    run_self(img, 0)
+    whole_cover = np.rint(rgba(img)[..., 2]) >= 1
+    bpy.data.images.remove(img)
+    met_first = hits(REACH)
+    asked = taken & whole_cover & ~met_first
+    met_long = hits(LONG_REACH * REACH, asked) if asked.any() else asked
+    good = met_first | met_long
+    need = whole_cover & ~good & ~grown(good, MARGIN) & covered(BAKE)
+    if need.any():  # with the hole its rim, or the rim would be the neighbour's smear
+        need = grown(need, MARGIN + 1) & whole_cover & ~good
+    reach = 2 * LONG_REACH
+    while need.any() and reach / 2 * REACH < FAR:
+        now = need & hits(reach * REACH, need)
+        if now.any():
+            rungs.append((reach, now))
+        need &= ~now
+        reach *= 2
+
+
+_source = {}
+
+
+def spread(img, good, ring):
+    """Empty texels inside take the nearest good one's value; the margin around islands too, where that nearest one
+    was not met by the first rays (Blender filled the margin from those alone)."""
+    side = img.size[0] // BAKE
+    if side not in _source:
+        up = lambda x: np.repeat(np.repeat(x, side, 0), side, 1)
+        fine, want = up(good), up((whole_cover | ring) & ~good)
+        h, w = fine.shape
+        at = np.where(fine.ravel(), np.arange(fine.size, dtype=np.int32), np.int32(-1))
+        todo = np.flatnonzero(want)
+        while todo.size:  # a step out at a time; only the texels still empty are looked at
+            y, x = np.divmod(todo, w)
+            got = np.full(todo.size, -1)
+            for near in ((y - 1) % h * w + x, (y + 1) % h * w + x, y * w + (x - 1) % w, y * w + (x + 1) % w):
+                got = np.where(got < 0, at[near], got)
+            met = got >= 0
+            if not met.any():
+                break
+            at[todo[met]] = got[met]
+            todo = todo[~met]
+        t = np.flatnonzero(want.ravel() & (at >= 0))
+        f = at[t]
+        use = up(whole_cover).ravel()[t] | ~up(met_first).ravel()[f]
+        _source[side] = t[use], f[use]
+    to, frm = _source[side]
+    a = rgba(img).reshape(-1, 4)
+    a[to] = a[frm]
+    img.pixels.foreach_set(a.ravel())
+
+
+def grown(mask, n):
+    """The mask with n texels more around it."""
+    for _ in range(n):
+        m = mask.copy()
+        m[1:] |= mask[:-1]; m[:-1] |= mask[1:]; m[:, 1:] |= mask[:, :-1]; m[:, :-1] |= mask[:, 1:]
+        mask = m
+    return mask
+
+
+def far(name, img, bake_it):
+    """The planned holes in one map, then what is still empty from the nearest texel met."""
+    global missed, LONG_REACH
+    if whole_cover is None:
+        return
+    keep, keep_reach = missed, LONG_REACH
+    for k, mask in rungs:
+        missed, LONG_REACH = mask, k
+        if name == "normal" and img.size[0] > BAKE:  # at the colour maps' size: one pass, not a quarter at a time
+            small = image("normal_far", False)
+            again_longer(name, small, bake_it)
+            y, x = np.nonzero(mask)
+            got, n = rgba(small)[y, x], img.size[0] // BAKE
+            bpy.data.images.remove(small)
+            a = rgba(img)
+            for i in range(n):
+                for j in range(n):
+                    a[y * n + i, x * n + j] = got
+            img.pixels.foreach_set(a.ravel())
+            del a
+            continue
+        again_longer(name, img, bake_it)
+    missed, LONG_REACH = keep, keep_reach
+    filled = met_first | met_long
+    for _, mask in rungs:
+        filled = filled | mask
+    spread(img, filled, grown(whole_cover, MARGIN) & ~whole_cover)
+
+
 t = time.time()
 maps["normal"] = image("normal", False, BAKE * NORMAL_SUPER)
 scene.cycles.samples = NORMAL_SAMPLES
@@ -627,7 +770,7 @@ missed_first = missed_left = 0
 # A ray can meet the back of a sheet: where the cut lies deeper than REACH under the original's outer sheet, the ray
 # starts between the outer and the inner one and goes into the inner one from behind. Nothing seen from outside is
 # there, and it drew round dark patches (the knight's back, the chest's spikes, 2026-12-02): the TILT cap below only
-# bends what came back. Such a texel counts as missed, as bakers do it (Substance's Ignore Backface): it is baked again
+# bends what came back. Such a texel counts as missed, as bakers do it (Marmoset's Ignore Backfaces): it is baked again
 # with the longer rays, and taken only where those meet a front. In the normal map the islands' edges and margins
 # count too, or the patch may stay as a thin line along a seam; not in the colour maps, where longer rays met other
 # parts there (the mech at 20k close up 1.55 -> 1.72 %, 1.58 so). A real fold, turned over for the longer rays as well, stays for TILT.
@@ -679,7 +822,12 @@ if not NORMAL_ONLY:
     missed_first = int(missed.sum())
     if behind is not None:
         missed = missed | behind  # the other maps read the back there too
+    if missed_first and FAR:
+        tf = time.time()
+        plan_far(missed)
+        timings["farPlan"] = round(time.time() - tf, 1)
     again_longer("metallicRoughness", maps["metallicRoughness"], lambda img, need: run("EMIT", img))
+    far("metallicRoughness", maps["metallicRoughness"], lambda img, need: run("EMIT", img))
     unshine(undo)
     timings["metallicRoughness"] = round(time.time() - t, 1)
     t = time.time()
@@ -691,6 +839,7 @@ if not NORMAL_ONLY:
         first = rgba(maps["normal"]).copy()
         first[where] = longer[where]
         maps["normal"].pixels.foreach_set(first.ravel())
+    far("normal", maps["normal"], bake_normal)
     scene.cycles.samples = SAMPLES
     missed_left = int((empty & misses()).sum())
     timings["normalLonger"] = round(time.time() - t, 1)
@@ -701,6 +850,7 @@ if not NORMAL_ONLY and glows():
     maps["emissive"] = image("emissive", True)
     run("EMIT", maps["emissive"])
     again_longer("emissive", maps["emissive"], lambda img, need: run("EMIT", img))
+    far("emissive", maps["emissive"], lambda img, need: run("EMIT", img))
     timings["emissive"] = round(time.time() - t, 1)
 
 # Base colour is baked as light the heavy model gives off too: Cycles' diffuse colour pass is base colour x
@@ -711,6 +861,7 @@ for name, socket_name, colour in [] if NORMAL_ONLY else [("baseColor", "Base Col
     maps[name] = image(name, colour)
     run("EMIT", maps[name])
     again_longer(name, maps[name], lambda img, need: run("EMIT", img))
+    far(name, maps[name], lambda img, need: run("EMIT", img))
     timings[name] = round(time.time() - t, 1)
 
 # The normal map tilts the light model's surface at most TILT degrees. Steeper texels are rays that met the
@@ -914,4 +1065,4 @@ for o in low:
 np.vstack(corners).tofile(os.path.join(OUT, "corners.f32"))
 with open(os.path.join(OUT, "corners.json"), "w") as fh:
     json.dump(meshes, fh)
-print(json.dumps({"bake": {"size": SIZE, "normalOnly": NORMAL_ONLY, "supersample": SUPER, "samples": SAMPLES, "reachPct": REACH * 100, "overlappedFaces": overlapped, "missedTexels": [missed_first, missed_left], "behindTexels": [behind_first, behind_left], "steepPct": round(100 * float(steep.mean()), 3) if steep.size else 0.0, "seconds": round(time.time() - t0, 1), "passes": timings, **({"height": height} if height else {})}}))
+print(json.dumps({"bake": {"size": SIZE, "normalOnly": NORMAL_ONLY, "supersample": SUPER, "samples": SAMPLES, "reachPct": REACH * 100, "overlappedFaces": overlapped, "missedTexels": [missed_first, missed_left], **({"farTexels": [[k, int(m.sum())] for k, m in rungs]} if rungs else {}), "behindTexels": [behind_first, behind_left], "steepPct": round(100 * float(steep.mean()), 3) if steep.size else 0.0, "seconds": round(time.time() - t0, 1), "passes": timings, **({"height": height} if height else {})}}))

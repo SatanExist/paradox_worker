@@ -1331,7 +1331,7 @@ class _BakeTooLong(RuntimeError):
 
 
 def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Path | None = None, quick: bool = False,
-          fill: bool = False, height: bool = False) -> dict[str, Any]:
+          fill: bool = False, height: bool = False, far: float = 0.0) -> dict[str, Any]:
     """Bake the original's look onto the cut in place: Blender (tools_blender/bake.py) makes new UVs and
     bakes base colour, roughness, metalness and a normal map carrying the shape the cut took away, then
     tools_node/graft.mjs puts them into the cut itself, so its nodes, skins, clips and morph targets stay
@@ -1343,7 +1343,9 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     faces of parts cut flat (_both_sides) and bakes again what met the back of a sheet (bake.py, backs). The search's
     quick bakes skip all four, so their numbers stay as they were. `fill`: paint the empty texture between islands
     too (bake.py), for the far LOD levels' small textures. `height`: also a height map for parallax (bake.py), returned
-    as info["height"] with its file ("path", the caller's to keep or delete) and the depth Godot's parallax wants."""
+    as info["height"] with its file ("path", the caller's to keep or delete) and the depth Godot's parallax wants.
+    `far`: how far the cut stands off the original at most, as a share of its size: holes the rays left empty are baked
+    again with longer ones, up to that (bake.py, far)."""
     turned = steps = None
     if not quick:
         from studio_bridge.game_steps import load_original, smooth_steps
@@ -1366,7 +1368,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
             both, heavy_both = _both_sides(light_copy), _both_sides(heavy_copy)
         done = subprocess.run(
             [_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--",
-             str(heavy_both), str(both), str(work), json.dumps({"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": not _has_colour(_glb_json(in_path)), **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}), **({"height": True} if height else {})})],
+             str(heavy_both), str(both), str(work), json.dumps({"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": not _has_colour(_glb_json(in_path)), **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}), **({"height": True} if height else {}), **({"far": far} if far and not quick else {})})],
             capture_output=True,
             text=True,
             timeout=900,
@@ -2100,7 +2102,7 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
     height = None
     if job.get("forBake"):
         baked = _bake(in_path, out_path, result["shift"], job["textureSize"], fill=bool(params.get("fill")),
-                      height=bool(params.get("height")))
+                      height=bool(params.get("height")), far=max(deviation["maxPct"], deviation.get("lostMaxPct") or 0) / 100)
         height = baked.get("height")
         if params.get("height"):
             steps.append(f"height map baked for parallax: grooves of the original down to {height['depthMm']:g} mm under the light surface "
