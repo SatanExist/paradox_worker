@@ -1310,13 +1310,14 @@ def _without_skin(path: Path) -> Path:
     return Path(name)
 
 
-def _both_sides(path: Path) -> Path:
+def _both_sides(path: Path, sheets: bool = False) -> Path:
     """A copy of the model for Blender where a triangle lying on another one's three vertices has vertices of its own, or
-    Blender drops one of the two (tools_node/pairs.mjs); the file itself when it has none."""
+    Blender drops one of the two (tools_node/pairs.mjs); the file itself when it has none. `sheets`: every sheet has
+    vertices of its own where sheets met in shared ones, or their smooth normals point into the wall."""
     fd, name = tempfile.mkstemp(suffix=".glb")
     os.close(fd)
     out = Path(name)
-    done = subprocess.run([shutil.which("node") or "node", str(TOOLS_NODE / "pairs.mjs"), str(path), str(out)],
+    done = subprocess.run([shutil.which("node") or "node", str(TOOLS_NODE / "pairs.mjs"), str(path), str(out), *(["sheets"] if sheets else [])],
                           capture_output=True, text=True, timeout=600)
     if done.returncode == 0 and out.stat().st_size:
         return out
@@ -1365,7 +1366,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     heavy_both = heavy_copy
     try:
         if not quick:
-            both, heavy_both = _both_sides(light_copy), _both_sides(heavy_copy)
+            both, heavy_both = _both_sides(light_copy, sheets=True), _both_sides(heavy_copy)
         done = subprocess.run(
             [_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--",
              str(heavy_both), str(both), str(work), json.dumps({"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": not _has_colour(_glb_json(in_path)), **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}), **({"height": True} if height else {}), **({"far": far} if far and not quick else {})})],
