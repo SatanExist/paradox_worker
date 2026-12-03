@@ -4,6 +4,7 @@ the original better. Same vertices, same number of triangles, same file size: on
 
 Checked 2026-11-05 at the exam budgets: closer up close on 14 of 20 models, about the same on 5, one a little
 further by the number only (TRELLIS bust .87 -> 1.08, the same to the eye); the operative's mask visibly cleaner.
+A turn may not leave a part of the original bare either (game_cover, 2026-12-03).
 Folds stay (they need even triangles, see the exam notes). Deterministic: no random numbers, pairs in a fixed order.
 """
 from __future__ import annotations
@@ -118,7 +119,8 @@ class _Cost:
         return values[:, 0], values[:, 1]
 
 
-def _turn(V, T, original) -> tuple[Any, int]:
+def _turn(V, T, original, cover, base) -> tuple[Any, int]:
+    """`base`: the number of this part's first triangle among all the cut's (cover counts them all)."""
     import numpy as np
 
     cost = _Cost(V, original)
@@ -162,8 +164,11 @@ def _turn(V, T, original) -> tuple[Any, int]:
         nn2, dn2 = cost.get(new2[idx])
         before, after = no1 + no2, nn1 + nn2
         better = (after < GAIN * before) & (dn1 + dn2 <= (do1 + do2) * DISTANCE_SLACK + 1e-16)
-        pick = idx[better]
-        order = np.argsort(-(before - after)[better], kind="stable")
+        pick, gain = idx[better], (before - after)[better]
+        if len(pick):
+            good = cover.pairs(V, base, P[pick][:, :2], old1[pick], old2[pick], new1[pick], new2[pick], DISTANCE_SLACK)
+            pick, gain = pick[good], gain[good]
+        order = np.argsort(-gain, kind="stable")
         used = np.zeros(len(T), bool)
         done = 0
         for k in order.tolist():
@@ -173,6 +178,7 @@ def _turn(V, T, original) -> tuple[Any, int]:
             used[t1] = used[t2] = True
             T[t1] = (c, u, d)
             T[t2] = (d, v, c)
+            cover.turned(V, base, t1, t2, T[t1], T[t2])
             done += 1
         total += done
         if not done:
@@ -189,13 +195,16 @@ def turn_diagonals(original: Path, cut: Path, shift, mesh=None) -> dict[str, int
     raw, gltf, bin0 = _read(cut)
     if set(gltf.get("extensionsUsed", [])) & {"KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_mesh_quantization"}:
         return {"turned": 0, "faces": 0}
-    if mesh is None:
-        from studio_bridge.game_steps import load_original
+    from studio_bridge.game_cover import Cover
+    from studio_bridge.game_steps import _Cut, load_original
 
+    if mesh is None:
         mesh = load_original(original, shift)
     HV, HF, Hn, tree = mesh.V, mesh.F, mesh.n, mesh.tree
     worlds = _worlds(gltf)
     data = bytearray(raw)
+    whole = _Cut(cut)  # all parts' triangles, in the order the loop below meets them
+    cover = Cover(mesh, whole.X, whole.G)
     turned = faces = 0
     done: set[int] = set()
     for ni, node in enumerate(gltf.get("nodes", [])):
@@ -215,7 +224,7 @@ def turn_diagonals(original: Path, cut: Path, shift, mesh=None) -> dict[str, int
             kind = np.dtype(COMPONENT[ia["componentType"]])
             where = bin0 + iv.get("byteOffset", 0) + ia.get("byteOffset", 0)
             T = np.frombuffer(raw, kind, ia["count"], where).astype(np.int64).reshape(-1, 3).copy()
-            T, n = _turn(V, T, (HV, HF, Hn, tree))
+            T, n = _turn(V, T, (HV, HF, Hn, tree), cover, faces)
             turned += n
             faces += len(T)
             data[where:where + ia["count"] * kind.itemsize] = T.reshape(-1).astype(kind).tobytes()
