@@ -13,7 +13,7 @@ import { center, compactPrimitive, dedup, dequantize, getBounds, prune, reorder,
 import draco3d from "draco3dgltf";
 import { MeshoptDecoder, MeshoptEncoder, MeshoptSimplifier } from "meshoptimizer";
 import sharp from "sharp";
-import { stats, TRIANGLES } from "./stats.mjs";
+import { copies, stats, TRIANGLES } from "./stats.mjs";
 
 const [input, output, rawParams] = process.argv.slice(2);
 if (!input || !output) {
@@ -165,6 +165,15 @@ function skinPull(prim, mesh, positions) {
  */
 function triangleMeshes(doc) {
   const out = [];
+  // How many times each mesh is drawn: a mesh placed at several nodes (chess pieces, wheels) is drawn at each, and
+  // at each copy GPU instancing places.
+  const draws = new Map();
+  for (const scene of doc.getRoot().listScenes()) {
+    scene.traverse((node) => {
+      const mesh = node.getMesh();
+      if (mesh) draws.set(mesh, (draws.get(mesh) ?? 0) + copies(node));
+    });
+  }
   for (const mesh of doc.getRoot().listMeshes()) {
     const matrix = placement(mesh);
     for (const prim of mesh.listPrimitives()) {
@@ -213,6 +222,7 @@ function triangleMeshes(doc) {
         budgetWeights,
         channels,
         matrix,
+        draws: draws.get(mesh) ?? 0,
         indices: Uint32Array.from(indices.getArray()),
         scale: MeshoptSimplifier.getScale(positions, 3),
       });
@@ -544,6 +554,10 @@ function cutWithin(prims, error, modelScale) {
 }
 
 const triangleCount = (prims) => prims.reduce((n, p) => n + p.indices.length / 3, 0);
+// Triangles drawn, as an engine draws them and stats() reports them: a mesh at two nodes counts twice. The budget is
+// in these. Counted once a mesh, a model of repeated parts came out over it by as many times as they repeat:
+// ABeautifulGame 22,408 at 10,000, a model with its twin inside 9,856 at 5,000 (2026-12-04).
+const drawnCount = (prims) => prims.reduce((n, p) => n + p.draws * p.indices.length / 3, 0);
 
 
 await MeshoptDecoder.ready;
@@ -610,15 +624,26 @@ if (maxError !== null) {
 if (keep) steps.push(`kept ${keepPoints(prims)} vertices where a first cut lost detail`);
 let seamsLoosened = false;
 protectSkinCuts(prims);
-if (triangleCount(prims) > targetTris) {
+if (drawnCount(prims) > targetTris) {
   // The budget is what was asked for, so the error limit is off. UV seams stay locked, which
   // keeps textures in place; AI models are so full of seams that this can stop well short.
   // Joined across seams (forBake), only Permissive gets far: without it meshopt stalled at 8x the budget.
-  cut(prims, targetTris / triangleCount(prims), [...(params.forBake ? ["Permissive"] : []), ...EVEN, ...PRUNE]);
+  // The cut counts each mesh's triangles once: where parts repeat unequally (16 pawns, 2 kings, 1 board) one cut by
+  // the share lands over the budget (ABeautifulGame 12,734 at 10,000), so it is cut again by what is left, while that
+  // still takes triangles off. Without repeated parts one cut lands on the budget, and a model stays as it was.
+  const rounds = prims.some((p) => p.draws > 1) ? 4 : 1;
+  const toBudget = (flags) => {
+    for (let round = 0; round < rounds && drawnCount(prims) > targetTris * (round ? 1.05 : 1); round++) {
+      const was = drawnCount(prims);
+      cut(prims, targetTris / was, flags);
+      if (drawnCount(prims) > was * 0.99) break;
+    }
+  };
+  toBudget([...(params.forBake ? ["Permissive"] : []), ...EVEN, ...PRUNE]);
   steps.push(`triangles cut to ${targetTris}`);
-  if (triangleCount(prims) > targetTris * 1.05) {
+  if (drawnCount(prims) > targetTris * 1.05) {
     // Only then let it collapse across seams: the budget is met, textures near seams may shift.
-    cut(prims, targetTris / triangleCount(prims), ["Permissive", ...EVEN, ...PRUNE]);
+    toBudget(["Permissive", ...EVEN, ...PRUNE]);
     steps.push("UV seams loosened to reach the budget");
     seamsLoosened = true;
   }

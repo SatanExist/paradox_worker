@@ -155,6 +155,23 @@ def _sample(img, uv, smooth: bool = False):
     return img[y, x]
 
 
+def _rebased(m: dict[str, Any], centre, radius: float):
+    """The model and the view centre moved by a whole number of cells as big as the model (a power of two), so they
+    lie near zero: Embree meets rays in 32-bit numbers, which far out step coarsely, a model 100 km from the origin
+    drew in steps of 1 % of its size and was judged 6.28 % off its own cut (far_away, 2026-12-04), as engines move the
+    origin (camera-relative rendering, Unreal's large world coordinates). Near zero the move is none and nothing
+    changes; far out it is exact in floats."""
+    import math
+
+    import numpy as np
+
+    cell = 2.0 ** math.ceil(math.log2(max(float(radius), 1e-30)))
+    o = np.round(np.asarray(centre, float) / cell) * cell
+    if not o.any():
+        return m, centre
+    return {**m, "V": m["V"] - o}, np.asarray(centre, float) - o
+
+
 def _draw(m: dict[str, Any], centre, radius: float, view, res: int = RES, away: float = 0.0, ss: int = 1) -> tuple[Any, dict[str, Any]]:
     """One view: the outline and three pictures (everything, texture alone, light alone). The rays start `away` (at
     least 2 * radius) in front of the centre: a close frame passes a distance outside the whole model.
@@ -168,6 +185,7 @@ def _draw(m: dict[str, Any], centre, radius: float, view, res: int = RES, away: 
     import numpy as np
     from scipy import ndimage
 
+    m, centre = _rebased(m, centre, radius)
     d = -np.asarray(view, float)
     d /= np.linalg.norm(d)
     up = np.array([0.0, 1.0, 0.0]) if abs(d[1]) < 0.9 else np.array([0.0, 0.0, -1.0])
@@ -358,6 +376,7 @@ def _drawn(m: dict[str, Any], centre, radius: float, view, res: int, also_met: b
     import igl.embree
     import numpy as np
 
+    m, centre = _rebased(m, centre, radius)
     d = -np.asarray(view, float)
     d /= np.linalg.norm(d)
     origins = _origins(centre, radius, view, res)

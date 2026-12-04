@@ -4,6 +4,14 @@ import { ImageUtils } from "@gltf-transform/core";
 
 export const TRIANGLES = 4;
 
+/** How many times a node draws its mesh: once, or once for each copy EXT_mesh_gpu_instancing places (SimpleInstancing:
+ * one 12-triangle cube drawn 125 times, reported as 12 triangles until 2026-12-04). */
+export function copies(node) {
+  const instanced = node.getExtension("EXT_mesh_gpu_instancing");
+  const attribute = instanced?.listAttributes?.()[0];
+  return attribute ? attribute.getCount() : 1;
+}
+
 /** What a game dev looks at: triangles drawn, vertices, materials, how big the textures are. */
 export function stats(doc, path) {
   let triangles = 0;
@@ -16,7 +24,7 @@ export function stats(doc, path) {
         if (prim.getMode() !== TRIANGLES) continue;
         const position = prim.getAttribute("POSITION");
         const indices = prim.getIndices();
-        triangles += Math.floor((indices ? indices.getCount() : position ? position.getCount() : 0) / 3);
+        triangles += copies(node) * Math.floor((indices ? indices.getCount() : position ? position.getCount() : 0) / 3);
         vertices += position ? position.getCount() : 0;
       }
     });
