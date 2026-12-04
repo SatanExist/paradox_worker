@@ -2185,13 +2185,24 @@ def _ray_thickness(m, pts, inward, ei=None):
     return np.median(dist, axis=1)
 
 
-def _spot_labels(p):
-    """Points (n, 3, mm) grouped into spots: points in cells of THIN_SPOT_CELL_MM that touch (26 neighbours) are one
-    spot. Returns each point's spot number."""
+def thin_spots(m, printer: Printer) -> dict[str, Any]:
+    """Where the walls are thinner than the printer holds (Printer.min_wall_mm, "fragile") or prints at all
+    (min_print_mm, "won't print"): the shares of the surface, and the spots (thin points within 2 mm of each
+    other, from 1 mm² up), biggest first, each with where it is, its size, its area and its thinnest wall.
+    The mean wall (2·V/A) can't see these: a solid knight with 0.3 mm fingers has a mean wall of 3 mm, and on
+    trellis2_chest a 0.22 mm skin hangs 0.9 mm off the filled core. `m` is closed, in mm; positions in its frame."""
     import numpy as np
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
 
+    pts, thick = wall_thickness(m)
+    thin = thick < printer.min_wall_mm
+    out: dict[str, Any] = {"minWallMm": printer.min_wall_mm, "minPrintMm": printer.min_print_mm,
+                           "share": round(float(thin.mean()), 4), "unprintableShare": round(float((thick < printer.min_print_mm).mean()), 4),
+                           "spots": []}
+    if not thin.any():
+        return out
+    p, t = pts[thin], thick[thin]
     cell = np.floor(p / THIN_SPOT_CELL_MM).astype(np.int64)
     keys, of = np.unique(cell, axis=0, return_inverse=True)
     of = of.ravel()
@@ -2209,56 +2220,7 @@ def _spot_labels(p):
                 cols.append(order[at[ok]])
     r, c = np.concatenate(rows), np.concatenate(cols)
     _, lab = connected_components(coo_matrix((np.ones(len(r)), (r, c)), shape=(len(keys),) * 2), directed=False)
-    return lab[of]
-
-
-def holds_at_scale(centre, area, need):
-    """How much bigger the model must print for its walls to hold as modelled: the faces the thickening grows (their
-    centres and areas, mm) with `need`, the wall each wants over the one it has (> 1). Returns (scale, curve).
-    scale: grouped into spots as thin_spots does, a spot under THIN_SPOT_MIN_MM2 left out (tips and needle points,
-    which it leaves out too), each spot's need its 95th percentile (the mirror of its thinnest wall, the 5th): the
-    largest; 0 when no spot is left. A sheet of two surfaces lying a hair apart needs hundreds (meshy_pistol's flat
-    sides, 0.002 mm: 357), so the scale alone can read "43 metres". curve: the need at every 5 % of their area,
-    smallest first, so the share that holds at any size can be read off (holds_share)."""
-    import numpy as np
-
-    if not len(centre):
-        return 0.0, []
-    o = np.argsort(need, kind="stable")
-    cum = np.cumsum(area[o]) / float(area.sum())
-    curve = [round(float(v), 2) for v in np.interp(np.linspace(0, 1, 21), np.r_[0.0, cum], np.r_[need[o][0], need[o]])]
-    spot = _spot_labels(centre)
-    big = np.bincount(spot, weights=area) >= THIN_SPOT_MIN_MM2
-    if not big.any():
-        return 0.0, curve
-    return float(max(np.percentile(need[spot == k], 95) for k in np.nonzero(big)[0])), curve
-
-
-def holds_share(curve, scale: float) -> float:
-    """Of the walls the thickening grows, the share by area that holds as modelled printed `scale` times bigger
-    (curve as holds_at_scale gives it)."""
-    import numpy as np
-
-    return float(np.interp(scale, curve, np.linspace(0, 1, len(curve)), left=0.0, right=1.0)) if curve else 0.0
-
-
-def thin_spots(m, printer: Printer) -> dict[str, Any]:
-    """Where the walls are thinner than the printer holds (Printer.min_wall_mm, "fragile") or prints at all
-    (min_print_mm, "won't print"): the shares of the surface, and the spots (thin points within 2 mm of each
-    other, from 1 mm² up), biggest first, each with where it is, its size, its area and its thinnest wall.
-    The mean wall (2·V/A) can't see these: a solid knight with 0.3 mm fingers has a mean wall of 3 mm, and on
-    trellis2_chest a 0.22 mm skin hangs 0.9 mm off the filled core. `m` is closed, in mm; positions in its frame."""
-    import numpy as np
-
-    pts, thick = wall_thickness(m)
-    thin = thick < printer.min_wall_mm
-    out: dict[str, Any] = {"minWallMm": printer.min_wall_mm, "minPrintMm": printer.min_print_mm,
-                           "share": round(float(thin.mean()), 4), "unprintableShare": round(float((thick < printer.min_print_mm).mean()), 4),
-                           "spots": []}
-    if not thin.any():
-        return out
-    p, t = pts[thin], thick[thin]
-    spot = _spot_labels(p)
+    spot = lab[of]
     per_point = float(m.area) / len(pts)
     sizes = np.bincount(spot)
     for k in np.argsort(-sizes, kind="stable")[:5]:
@@ -2478,11 +2440,6 @@ def _wall_moves(V, F, near, target, lo, seen_too, draft=False, meet=0.0, leaf_to
             d = np.where(leaf, (leaf_to - th[thin]) * w, d)
             keep &= ~leaf | (d > 0)
             info["shortLeaf"] = int(leaf.sum())
-        # the print size where none of this would move: a tapered edge and a short stub stay thin at any size
-        want = np.where(leaf, leaf_to, lo) if leaf_to > 0 else np.full(len(which), lo)
-        hold = ~edge & ~stub & (want > th[which])
-        scale, curve = holds_at_scale(centre[which[hold]], np.asarray(s.area_faces, np.float64)[nf[which[hold]]], want[hold] / th[which[hold]])
-        info["holdsAtScale"], info["holdCurve"] = round(scale, 2), curve
     which, d = which[keep], d[keep]
     if not len(which):
         return None
