@@ -141,6 +141,42 @@ for o in high + low:
     o.active_shape_key_index = 0
 bpy.context.view_layer.update()
 
+# The heavy model as one object. Selected-to-active runs the render engine once for each selected heavy object (Blender
+# 4.5 object_bake_api.cc: RE_bake_engine in a loop over the high-poly objects; where each ray lands is found once, for
+# all of them), and each run syncs the whole scene: ABeautifulGame's 49 parts made every pass 49 Cycles runs, 25-40 s a
+# pass whatever the texture size, 2-4 min a quick bake. Joined, as bakers take one high mesh per bake group (Marmoset),
+# it is one run a pass (two with mirrored parts, below). Each part as it renders (shape keys at rest), in its place in the world.
+if len(high) > 1:
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    pieces = []
+    for o in high:
+        piece = bpy.data.objects.new(o.name, bpy.data.meshes.new_from_object(o.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph))
+        scene_collection = bpy.context.scene.collection
+        scene_collection.objects.link(piece)
+        piece.matrix_world = o.matrix_world.copy()
+        pieces.append(piece)
+    for o in high:
+        mesh = o.data
+        bpy.data.objects.remove(o)
+        if not mesh.users:
+            bpy.data.meshes.remove(mesh)
+    # Mirrored parts (negative scale) join only each other: join moves a part's points into the kept one's space but
+    # does not turn its faces, so a mirrored part joined to a plain one came out inside out, its normals patchy
+    # (NegativeScaleTest); between two mirrored ones the move is not a mirror. Blender's own bake marks such a part
+    # flipped (is_flip_object), which the joined mirrored object still is.
+    high = []
+    for group in ([p for p in pieces if p.matrix_world.determinant() >= 0], [p for p in pieces if p.matrix_world.determinant() < 0]):
+        if not group:
+            continue
+        bpy.ops.object.select_all(action="DESELECT")
+        for piece in group:
+            piece.select_set(True)
+        bpy.context.view_layer.objects.active = group[0]
+        if len(group) > 1:
+            bpy.ops.object.join()
+        high.append(group[0])
+    bpy.context.view_layer.update()
+
 corners = [o.matrix_world @ Vector(c) for o in high for c in o.bound_box]
 extent = max(max(c[i] for c in corners) - min(c[i] for c in corners) for i in range(3)) or 1.0 if corners else 1.0
 
