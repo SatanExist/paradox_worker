@@ -115,7 +115,7 @@ def _make(in_path: Path, out: Path) -> None:
 
     began = time.time()
     coacd.set_log_level("error")
-    mesh = _load(in_path)  # unpacks Draco / meshopt; refuses an empty or flat model
+    mesh = _load(in_path, shape_only=True)  # unpacks Draco / meshopt; refuses an empty or flat model
     pieces = coacd.run_coacd(coacd.Mesh(np.asarray(mesh.vertices, float), np.asarray(mesh.faces, np.int64)),
                              max_convex_hull=MAX_PIECES, max_ch_vertex=MAX_POINTS, decimate=True, seed=0,
                              mcts_iterations=MCTS_ITERATIONS)

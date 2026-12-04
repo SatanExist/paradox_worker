@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 import bmesh
 import bpy
 import numpy as np
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 argv = sys.argv[sys.argv.index("--") + 1:]
 HIGH, LOW, OUT = argv[:3]
@@ -120,6 +120,18 @@ for o in bpy.data.objects:
         o.location += Vector((sx, -sz, sy))
 bpy.context.view_layer.update()
 low = imported(LOW)
+# A part that repeats (one mesh placed at several nodes: chess pieces, wheels) is one mesh with one set of UVs, so its
+# places share texels: it is unwrapped and baked once, at its first place, as bakers treat instances. The other places
+# get a copy of their own and stay out of the bakes. Shared, the mesh could not be changed at all ("Modifiers cannot be
+# applied to multi-user data"): ABeautifulGame and NegativeScaleTest went unbaked (2026-12-04).
+unique = []
+for o in low:
+    if any(o.data == u.data for u in unique):
+        o.data = o.data.copy()
+        o.hide_render = True
+    else:
+        unique.append(o)
+low = unique
 if not low or not (high or UNWRAP_ONLY):
     raise SystemExit("no meshes to bake")
 
@@ -364,6 +376,59 @@ for o in low:
     o.data.materials.clear()
     o.data.materials.append(target)
 
+# One object to bake into. Blender bakes selected-to-active into the active object only, so a light model of several
+# parts was baked part by part, and each bake loads the whole scene again: TextureTransformMultiTest, 29 parts, ran past
+# 3000 bakes and 15 minutes. Bakers bake all the parts of one texture set together (Marmoset's bake groups, the parts
+# joined in Blender, as Djh Bake Batcher does), and part by part Blender's margin around one part's islands can paint
+# over the next part's texels (Blender issue #83971). The parts are joined into a copy that only the bakes see, in world
+# space; the parts themselves stay as they are for write_corners and the light file. One part is its own target.
+if len(low) > 1:
+    pieces = []
+    for o in low:
+        piece = o.copy()
+        piece.data = o.data.copy()
+        piece.parent = None
+        piece.animation_data_clear()
+        scene.collection.objects.link(piece)
+        if piece.data.shape_keys:  # the rest shape stays (the bake sees it: show_only_shape_key, index 0)
+            piece.shape_key_clear()
+        piece.data.transform(o.matrix_world)
+        piece.matrix_world = Matrix.Identity(4)
+        pieces.append(piece)
+    bpy.ops.object.select_all(action="DESELECT")
+    for piece in pieces:
+        piece.select_set(True)
+    bpy.context.view_layer.objects.active = pieces[0]
+    bpy.ops.object.join()
+    targets = [pieces[0]]
+    for o in low:
+        o.hide_render = True
+    # The joined copy's object space is world space: the corners' normals and tangents too, for to_tangent.
+    at = 0
+    for o in low:
+        n = len(o.data.loops)
+        m = np.array(o.matrix_world)[:3, :3]
+        if not np.array_equal(m, np.eye(3)):
+            unit = lambda v: v / np.linalg.norm(v, axis=1, keepdims=True).clip(1e-20)
+            corner_normals[at:at + n] = unit(corner_normals[at:at + n] @ np.linalg.inv(m))
+            corner_tangents[at:at + n, :3] = unit(corner_tangents[at:at + n, :3] @ m.T)
+            corner_tangents[at:at + n, 3] *= np.sign(np.linalg.det(m))
+        at += n
+else:
+    targets = low
+
+
+def high_materials():
+    """Each of the heavy model's materials once. Parts share materials (a repeated mesh always does): shine_packed run
+    twice on one material left it glowing after unshine (the second undo put back the first one's glow), and the
+    repeated chess pieces came out baked white (ABeautifulGame, 2026-12-04)."""
+    found = []
+    for o in high:
+        for material in o.data.materials:
+            if material is not None and material not in found:
+                found.append(material)
+    return found
+
 
 def principled(material):
     return next((n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if material and material.use_nodes else None
@@ -375,7 +440,7 @@ def run(kind, img, margin=None, **extra):
     bpy.ops.object.select_all(action="DESELECT")
     for o in high:
         o.select_set(True)
-    for i, o in enumerate(low):
+    for i, o in enumerate(targets):
         o.select_set(True)
         bpy.context.view_layer.objects.active = o
         bpy.ops.object.bake(type=kind, use_clear=(i == 0), margin=margin, **extra)
@@ -399,7 +464,7 @@ def run_self(img, margin, show=None):
         o.hide_render = True
     try:
         bpy.ops.object.select_all(action="DESELECT")
-        for i, o in enumerate(low):
+        for i, o in enumerate(targets):
             o.select_set(True)
             bpy.context.view_layer.objects.active = o
             bpy.ops.object.bake(type="EMIT", use_selected_to_active=False, use_clear=(i == 0), margin=margin)
@@ -472,7 +537,7 @@ def bake_normal(img, need=None):
     normal, where = float_image("normal_object", side), float_image("normal_where", side)
     turned, edged = float_image("normal_tangent", side), float_image("normal_edged", side)
     uvs = []
-    for o in low:
+    for o in targets:
         uv = np.empty(len(o.data.loops) * 2, dtype=np.float64)
         o.data.uv_layers.active.data.foreach_get("uv", uv)
         uvs.append(uv)
@@ -483,7 +548,7 @@ def bake_normal(img, need=None):
             if need is not None and not need[y * part:(y + 1) * part, x * part:(x + 1) * part].any():
                 continue
             if parts > 1:
-                for o, uv in zip(low, uvs):
+                for o, uv in zip(targets, uvs):
                     moved = uv.copy()
                     moved[0::2] = (uv[0::2] * whole - x * part + pad) / side
                     moved[1::2] = (uv[1::2] * whole - y * part + pad) / side
@@ -499,7 +564,7 @@ def bake_normal(img, need=None):
             got[..., 3] = 1.0
             done[y * part:(y + 1) * part, x * part:(x + 1) * part] = got[pad:pad + part, pad:pad + part]
     if parts > 1:
-        for o, uv in zip(low, uvs):
+        for o, uv in zip(targets, uvs):
             o.data.uv_layers.active.data.foreach_set("uv", uv)
             o.data.update()
     img.pixels.foreach_set(done.ravel())
@@ -509,21 +574,20 @@ def bake_normal(img, need=None):
 
 def shine(socket_name):
     """Make the heavy model glow with one of its inputs (as it is, texture or value) and nothing else."""
-    for o in high:
-        for material in o.data.materials:
-            p = principled(material)
-            if not p:
-                continue
-            tree = material.node_tree
-            for link in list(p.inputs["Emission Color"].links):
-                tree.links.remove(link)
-            given = p.inputs[socket_name]
-            if given.links:
-                tree.links.new(given.links[0].from_socket, p.inputs["Emission Color"])
-            else:
-                v = given.default_value
-                p.inputs["Emission Color"].default_value = tuple(v) if hasattr(v, "__len__") else (v, v, v, 1)
-            p.inputs["Emission Strength"].default_value = 1.0
+    for material in high_materials():
+        p = principled(material)
+        if not p:
+            continue
+        tree = material.node_tree
+        for link in list(p.inputs["Emission Color"].links):
+            tree.links.remove(link)
+        given = p.inputs[socket_name]
+        if given.links:
+            tree.links.new(given.links[0].from_socket, p.inputs["Emission Color"])
+        else:
+            v = given.default_value
+            p.inputs["Emission Color"].default_value = tuple(v) if hasattr(v, "__len__") else (v, v, v, 1)
+        p.inputs["Emission Strength"].default_value = 1.0
 
 
 def shine_packed():
@@ -531,27 +595,26 @@ def shine_packed():
     the texture that took two (a roughness pass, then metalness as light). Returns what to undo: the model's own
     emission is baked after this."""
     undo = []
-    for o in high:
-        for material in o.data.materials:
-            p = principled(material)
-            if not p:
-                continue
-            tree = material.node_tree
-            colour, strength = p.inputs["Emission Color"], p.inputs["Emission Strength"]
-            sources = [link.from_socket for link in colour.links]
-            for link in list(colour.links):
-                tree.links.remove(link)
-            mix = tree.nodes.new("ShaderNodeCombineColor")
-            mix.inputs["Red"].default_value = 0.0
-            for socket_name, channel in (("Roughness", "Green"), ("Metallic", "Blue")):
-                given = p.inputs[socket_name]
-                if given.links:
-                    tree.links.new(given.links[0].from_socket, mix.inputs[channel])
-                else:
-                    mix.inputs[channel].default_value = given.default_value
-            tree.links.new(mix.outputs["Color"], colour)
-            undo.append((tree, p, sources, tuple(colour.default_value), strength.default_value, mix))
-            strength.default_value = 1.0
+    for material in high_materials():
+        p = principled(material)
+        if not p:
+            continue
+        tree = material.node_tree
+        colour, strength = p.inputs["Emission Color"], p.inputs["Emission Strength"]
+        sources = [link.from_socket for link in colour.links]
+        for link in list(colour.links):
+            tree.links.remove(link)
+        mix = tree.nodes.new("ShaderNodeCombineColor")
+        mix.inputs["Red"].default_value = 0.0
+        for socket_name, channel in (("Roughness", "Green"), ("Metallic", "Blue")):
+            given = p.inputs[socket_name]
+            if given.links:
+                tree.links.new(given.links[0].from_socket, mix.inputs[channel])
+            else:
+                mix.inputs[channel].default_value = given.default_value
+        tree.links.new(mix.outputs["Color"], colour)
+        undo.append((tree, p, sources, tuple(colour.default_value), strength.default_value, mix))
+        strength.default_value = 1.0
     return undo
 
 
@@ -567,12 +630,11 @@ def unshine(undo):
 def glows():
     """Whether the heavy model gives off light of its own: Rodin's models carry all their colour that way
     (black base colour, the picture in the emissive texture), and baked without it the pump came out black."""
-    for o in high:
-        for material in o.data.materials:
-            p = principled(material)
-            if p and p.inputs["Emission Strength"].default_value > 0 and (
-                    p.inputs["Emission Color"].links or any(p.inputs["Emission Color"].default_value[:3])):
-                return True
+    for material in high_materials():
+        p = principled(material)
+        if p and p.inputs["Emission Strength"].default_value > 0 and (
+                p.inputs["Emission Color"].links or any(p.inputs["Emission Color"].default_value[:3])):
+            return True
     return False
 
 
@@ -647,7 +709,7 @@ def set_aside():
     gives the face)."""
     table = np.zeros((BAKE + 1, BAKE + 1), dtype=np.int64)
     table[1:, 1:] = missed.cumsum(0).cumsum(1)
-    for o in low:
+    for o in targets:
         uv = np.empty(len(o.data.loops) * 2, dtype=np.float64)
         o.data.uv_layers.active.data.foreach_get("uv", uv)
         tri = uv.reshape(-1, 3, 2) * BAKE - 0.5
@@ -660,7 +722,7 @@ def set_aside():
 
 
 def back_from_aside():
-    for o in low:
+    for o in targets:
         o.data.polygons.foreach_set("material_index", np.zeros(len(o.data.polygons), dtype=np.int32))
         o.data.materials.pop(index=len(o.data.materials) - 1)
         o.data.update()
@@ -967,7 +1029,7 @@ if HEIGHT:
         bake.use_selected_to_active = False
         try:
             bpy.ops.object.select_all(action="DESELECT")
-            for i, o in enumerate(low):
+            for i, o in enumerate(targets):
                 o.select_set(True)
                 bpy.context.view_layer.objects.active = o
                 bpy.ops.object.bake(type=kind, use_clear=(i == 0), margin=MARGIN)

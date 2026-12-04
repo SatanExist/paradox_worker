@@ -58,7 +58,7 @@ FULL_DETAIL_KEPT_UP_TO_FACES = 2_000_000
 TOOLS_MEMORY_GB = float(os.getenv("TOOLS_MEMORY_GB") or 7.0)
 # A run stopped for memory is tried once more with detail merged this coarsely: still under an FDM layer.
 FINE_DETAIL_RETRY_MM = 0.05
-GUARDED = {"print_prep"}
+GUARDED = {"print_prep", "game_prep"}
 SOLID_STEPS = {
     "repair": "made one closed solid (holes patched)",
     "restored": "made one closed solid (holes patched, lost pieces given back)",
@@ -215,11 +215,11 @@ def _merge_fine_detail(mesh, mm_per_unit: float, limit_mm: float = FINE_DETAIL_M
     }
 
 
-def _load(path: Path):
+def _load(path: Path, shape_only: bool = False):
     """Load for mesh work, refusing a model that came out empty or flat rather than 'fixing' it."""
     plain = _unpacked(path)
     try:
-        mesh = load_glb_mesh(plain)
+        mesh = load_glb_mesh(plain, shape_only)
     finally:
         if plain != path:
             try:
@@ -889,6 +889,10 @@ HIDDEN_RAYS_PER_CALL = 1_500_000  # rays a process casts at once (a few hundred 
 # 8 of them, 112 -> 24 s, the same faces seen; the dog 43 -> 13 s.
 HIDDEN_PROCESSES = 8
 HIDDEN_PROCESSES_FROM_TRIS = 200_000
+# Each process holds its own copy of the model and builds its own search tree on it: 2.2 GB a process for a sphere of
+# 5M triangles (2026-12-04), when four of them beside the job's own 3.9 GB took 12.6 GB. As many start as fit
+# beside the job under TOOLS_MEMORY_GB; one that doesn't fit at all casts here, as a small model does.
+HIDDEN_PROCESS_BYTES_PER_TRI = 470
 _HIDDEN: dict[tuple, dict[str, Any]] = {}  # per job: the original's file → what of it is hidden, how tangled
 
 # Spikes up close: triangles of a cut piercing other triangles of it (tangledPct, % of its triangles, over
@@ -987,11 +991,12 @@ def _seen_faces(V, F, directions: int):
 
     import numpy as np
 
-    # The cores this process may use (a container can see the whole machine's), fewer for a huge model:
-    # each process holds its own copy of it.
+    # The cores this process may use (a container can see the whole machine's), and the copies that fit in memory.
     cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-    most = HIDDEN_PROCESSES if len(F) <= HIDDEN_HUGE_TRIS else HIDDEN_PROCESSES // 2
-    workers = min(most, cores) if len(F) >= HIDDEN_PROCESSES_FROM_TRIS else 1
+    room = TOOLS_MEMORY_GB * 2**30 - _rss(os.getpid())
+    fit = int(room // (HIDDEN_PROCESS_BYTES_PER_TRI * max(len(F), 1)))
+    workers = min(HIDDEN_PROCESSES, cores, fit) if len(F) >= HIDDEN_PROCESSES_FROM_TRIS else 1
+    workers = max(workers, 1)
     pool = None
     if workers > 1:
         try:  # spawn: the same everywhere, and no forking of a process that has threads
@@ -1283,6 +1288,9 @@ def _game_mjs(in_path: Path, out_path: Path, job: dict[str, Any]) -> dict[str, A
     return result
 
 
+BAKE_LIMIT_S = 900  # Blender and bake.mjs together
+
+
 def _blender() -> str | None:
     """Blender for baking: BLENDER_BIN, else one on the PATH; None where there is none (the tools image)."""
     return os.getenv("BLENDER_BIN") or shutil.which("blender")
@@ -1405,7 +1413,10 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
             commands.append([shutil.which("node") or "node", str(TOOLS_NODE / "bake.mjs"), files[0], files[2], json.dumps(settings)])
         started = time.monotonic()
         for command in commands:
-            done = subprocess.run(command, capture_output=True, text=True, timeout=max(1, 900 - (time.monotonic() - started)))
+            try:  # the whole tree: Blender's own node helpers go with it
+                done = _run_tree(command, None, max(1, BAKE_LIMIT_S - (time.monotonic() - started)), None)
+            except subprocess.TimeoutExpired:  # a RuntimeError, so the plain cut is kept (_best_of)
+                raise RuntimeError(f"could not bake the textures in {BAKE_LIMIT_S // 60} minutes") from None
             lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
             if done.returncode != 0 or not lines:
                 raise RuntimeError(f"could not bake the textures: {(done.stderr or done.stdout).strip()[-300:]}")
@@ -1852,6 +1863,9 @@ def _mended(in_path: Path) -> dict[str, Any] | None:
     path = Path(name)
     done = subprocess.run([node, str(TOOLS_NODE / "repair.mjs"), str(in_path), name], capture_output=True, text=True, timeout=600)
     lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
+    if done.returncode == 3:  # nothing to work on: the reason is for the user
+        path.unlink(missing_ok=True)
+        raise ValueError(done.stderr.strip().splitlines()[-1][:300])
     if done.returncode != 0 or not lines:
         path.unlink(missing_ok=True)
         raise RuntimeError(f"could not read the model: {(done.stderr or done.stdout).strip()[-300:]}")
@@ -1862,6 +1876,8 @@ def _mended(in_path: Path) -> dict[str, Any] | None:
     steps = []
     if result.get("relabelled"):
         steps.append(f"read {result['relabelled']} textures by their content: the file named the wrong image format for them (as Godot and browsers do)")
+    if result.get("broken"):
+        steps.append(f"removed {result['broken']} triangles with a corner at no real place (a coordinate that is NaN or infinite: glTF forbids it, nothing can draw it)")
     if result.get("duplicates"):
         steps.append(f"removed {result['duplicates']} duplicate triangles (the same triangle twice: it flickers in an engine and spends the budget)")
     if result["stitched"]:
@@ -2239,8 +2255,6 @@ MAX_RIG_TRIES = 3
 def _run_tree(cmd, cwd, timeout, env):
     """subprocess.run, but a timeout stops the whole process tree: autorig.py starts its own Blender server, and a
     server left behind would hold the port and stop the next job (autorig.py refuses a server it did not start)."""
-    import signal
-
     posix = os.name == "posix"
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             start_new_session=posix,
@@ -2248,10 +2262,7 @@ def _run_tree(cmd, cwd, timeout, env):
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        if posix:
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        _kill_tree(proc.pid)
         proc.communicate()
         raise
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
@@ -2343,9 +2354,30 @@ def _rss(pid: int) -> int:
     return total
 
 
+def _kill_tree(pid: int) -> None:
+    """Stop a process and everything it started (Blender, node, a pool of ray casters): killing the process alone
+    leaves its children running on, holding their memory. The process leads its own group (_child, _run_tree)."""
+    import signal
+
+    if os.name == "posix":
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+
+
 def _child(operation: str, in_path: str, out_path: str, params: dict[str, Any], result: str) -> None:
-    """Runs in its own process: the tool, and its report as JSON for the parent."""
-    report = OPERATIONS[operation](Path(in_path), Path(out_path), params)
+    """Runs in its own process: the tool, and its report as JSON for the parent; a refusal or failure goes back
+    the same way, so the user reads the tool's own reason."""
+    if os.name == "posix":
+        os.setsid()  # its own group: _kill_tree takes its Blender, node and pools with it
+    try:
+        report = OPERATIONS[operation](Path(in_path), Path(out_path), params)
+    except (ValueError, RuntimeError) as exc:
+        Path(result).write_text(json.dumps({"failed": type(exc).__name__, "reason": str(exc)}), encoding="utf-8")
+        return
     Path(result).write_text(json.dumps(report), encoding="utf-8")
 
 
@@ -2358,25 +2390,28 @@ def _guarded(operation: str, in_path: Path, out_path: Path, params: dict[str, An
     limit = TOOLS_MEMORY_GB * 2**30
     result = out_path.with_suffix(".report.json")
     proc = multiprocessing.get_context("spawn").Process(
-        target=_child, args=(operation, str(in_path), str(out_path), params, str(result)), daemon=True
-    )
+        target=_child, args=(operation, str(in_path), str(out_path), params, str(result))
+    )  # not a daemon: game_prep starts its own pool of processes
     proc.start()
     peak = 0
     try:
         while proc.is_alive():
             peak = max(peak, _rss(proc.pid))
             if peak > limit:
-                proc.kill()
-                proc.join()
                 raise MemoryLimitError(f"needed more than {TOOLS_MEMORY_GB:g} GB")
             time.sleep(0.5)
         proc.join()
         if proc.exitcode != 0 or not result.is_file():
             raise RuntimeError(f"the tool stopped unexpectedly (exit {proc.exitcode})")
         report = json.loads(result.read_text(encoding="utf-8"))
+        if "failed" in report:
+            raise (ValueError if report["failed"] == "ValueError" else RuntimeError)(report["reason"])
         report.setdefault("timings", {})["peakGb"] = round(peak / 2**30, 2)
         return report
     finally:
+        if proc.is_alive():  # stopped for memory, or this process was interrupted
+            _kill_tree(proc.pid)
+            proc.join()
         result.unlink(missing_ok=True)
 
 
@@ -2392,6 +2427,11 @@ def run_operation(operation: str, in_path: Path, params: dict[str, Any]) -> tupl
     params = params or {}
     if operation not in GUARDED:
         report = fn(in_path, out_path, params)
+    elif operation == "game_prep":
+        try:
+            report = _guarded(operation, in_path, out_path, params)
+        except MemoryLimitError as exc:
+            raise MemoryLimitError(f"This model is too heavy for the game tool (it {exc}). Try a version with fewer triangles.") from None
     else:
         try:
             report = _guarded(operation, in_path, out_path, params)

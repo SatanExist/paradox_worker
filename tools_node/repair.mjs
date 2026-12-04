@@ -1,14 +1,15 @@
 // node repair.mjs <in.glb> <out.glb>
 // Mends what a broken model shows as holes before anything else looks at it: T-junctions are stitched and
 // triangles turned inside out are turned back (one-way per piece, closed pieces outward); exact duplicate
-// triangles are dropped; images whose label names another format than their bytes are relabelled. Run first by
+// triangles are dropped, and triangles with a corner at no real place (NaN, infinity); images whose label names another format than their bytes are relabelled. Run first by
 // game_prep (tools_ops.py), so the search for hidden faces, the cut, the bake and the look check all see the
 // mended model, as mesh tools do (Blender's Recalculate Outside, CGAL's repair before processing).
-// Writes <out.glb> only when it mended something; prints {before, relabelled, duplicates, stitched, turned, wrote} as JSON,
-// `before` being the original as the user uploaded it.
+// Writes <out.glb> only when it mended something; prints {before, relabelled, broken, duplicates, stitched, turned, wrote} as
+// JSON, `before` being the original as the user uploaded it. A file it can't read, or one with no surface left (no triangles,
+// or only flat ones: lines, points), exits 3 with the reason on stderr: there is nothing for the tools to work on.
 import { ImageUtils, Logger, NodeIO } from "@gltf-transform/core";
 import { ALL_EXTENSIONS } from "@gltf-transform/extensions";
-import { dedup, dequantize, weld } from "@gltf-transform/functions";
+import { compactPrimitive, dedup, dequantize, weld } from "@gltf-transform/functions";
 import draco3d from "draco3dgltf";
 import { MeshoptDecoder, MeshoptSimplifier } from "meshoptimizer";
 import { stats, TRIANGLES } from "./stats.mjs";
@@ -38,6 +39,61 @@ function byKey(keys, order, n) {
   const out = new Uint32Array(order.length);
   for (let i = 0; i < order.length; i++) out[start[keys[order[i]]]++] = order[i];
   return out;
+}
+
+/**
+ * Triangles with a corner at no real place: a coordinate that is NaN or infinite. glTF forbids them (the validator's
+ * ACCESSOR_INVALID_FLOAT) and nothing can draw them; every later step measures with them, and a cell walk over an
+ * infinite edge never ended (the stitch below, 2026-12-04). Dropped, as mesh libraries do on loading (trimesh's
+ * remove_infinite_values), and counted in the report.
+ */
+function dropBroken(doc) {
+  let dropped = 0;
+  for (const mesh of doc.getRoot().listMeshes()) {
+    for (const prim of mesh.listPrimitives()) {
+      const position = prim.getAttribute("POSITION");
+      const indexAccessor = prim.getIndices();
+      if (prim.getMode() !== TRIANGLES || !position || !indexAccessor) continue;
+      const pos = position.getArray();
+      const bad = (v) => !(Number.isFinite(pos[v * 3]) && Number.isFinite(pos[v * 3 + 1]) && Number.isFinite(pos[v * 3 + 2]));
+      const idx = indexAccessor.getArray();
+      const kept = [];
+      for (let t = 0; t + 2 < idx.length; t += 3) {
+        if (bad(idx[t]) || bad(idx[t + 1]) || bad(idx[t + 2])) dropped++;
+        else kept.push(idx[t], idx[t + 1], idx[t + 2]);
+      }
+      if (kept.length < idx.length) {
+        indexAccessor.setArray(new (idx.constructor)(kept));
+        compactPrimitive(prim); // their corners go too: the model's size and every grid below read all vertices
+      }
+    }
+  }
+  return dropped;
+}
+
+/** Whether any triangle is left that has an area: a model of lines, points, flat triangles or nothing has no surface. */
+function hasSurface(doc) {
+  for (const mesh of doc.getRoot().listMeshes()) {
+    for (const prim of mesh.listPrimitives()) {
+      const position = prim.getAttribute("POSITION");
+      if (prim.getMode() !== TRIANGLES || !position) continue;
+      const pos = position.getArray();
+      const idx = prim.getIndices()?.getArray() ?? Uint32Array.from({ length: position.getCount() }, (_, i) => i);
+      for (let t = 0; t + 2 < idx.length; t += 3) {
+        const [a, b, c] = [idx[t] * 3, idx[t + 1] * 3, idx[t + 2] * 3];
+        const u = [pos[b] - pos[a], pos[b + 1] - pos[a + 1], pos[b + 2] - pos[a + 2]];
+        const v = [pos[c] - pos[a], pos[c + 1] - pos[a + 1], pos[c + 2] - pos[a + 2]];
+        if (u[1] * v[2] - u[2] * v[1] || u[2] * v[0] - u[0] * v[2] || u[0] * v[1] - u[1] * v[0]) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Stops with the reason for the user: nothing here for the tools to work on. */
+function refuse(reason) {
+  console.error(reason);
+  process.exit(3);
 }
 
 /**
@@ -413,7 +469,13 @@ const io = new NodeIO()
     "draco3d.decoder": await draco3d.createDecoderModule(),
     "meshopt.decoder": MeshoptDecoder,
   });
-const doc = await io.read(input);
+let doc;
+try {
+  doc = await io.read(input);
+} catch (error) {
+  const first = String(error?.message ?? error).split(/\r?\n/)[0].slice(0, 160);
+  refuse(`the file isn't a glTF model that can be read (${first})`);
+}
 doc.setLogger(new Logger(Logger.Verbosity.ERROR));
 // first, so the original's stats read the textures' real sizes
 const relabelled = relabelImages(doc);
@@ -425,9 +487,11 @@ for (const ext of doc.getRoot().listExtensionsUsed()) {
   if (UNPACK.has(ext.extensionName)) ext.dispose();
 }
 await doc.transform(dedup(), weld());
+const broken = dropBroken(doc); // first: every step below measures with the corners
+if (!hasSurface(doc)) refuse("the model has no surface to work on: no triangles, or only flat ones (lines, points)");
 const duplicates = dropDuplicates(doc); // first: a copy would make its edges look shared by three
 const stitched = stitchTJunctions(doc);
 const turned = orientOutward(doc);
-const wrote = relabelled + duplicates + stitched + turned > 0;
+const wrote = relabelled + broken + duplicates + stitched + turned > 0;
 if (wrote) await io.write(output, doc);
-console.log(JSON.stringify({ before, relabelled, duplicates, stitched, turned, wrote }));
+console.log(JSON.stringify({ before, relabelled, broken, duplicates, stitched, turned, wrote }));
