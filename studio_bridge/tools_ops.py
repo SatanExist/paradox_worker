@@ -397,6 +397,42 @@ def print_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
             steps.append(text)
     except Exception as exc:  # a report extra: never worth failing the print for
         print(f"wall thickness not checked: {exc}")
+    # The other way out of thin walls: print it bigger. The size where the thickening would grow nothing (see
+    # holds_at_scale) when it fits the printer; else how much of it holds at the biggest size that fits. The same for
+    # printers holding thinner walls (walls scale with the size: one holding half the wall needs half the size).
+    grown = (solid or {}).get("thickened") or {}
+    if float(grown.get("holdsAtScale") or 0) > 1:
+        try:
+            from studio_bridge.print_solid import PRINTERS, holds_share, plate_fit
+
+            mm_body = trimesh.Trimesh(np.asarray(body.vertices) * to_mm, body.faces, process=False)
+            print_mm = float(height_mm or work_mm)  # the plate is checked at the print size, the walls were at work_mm
+
+            def option(p):  # (height where all holds, biggest height that fits, share holding there), in work_mm terms
+                ratio = p.min_wall_mm / printer.min_wall_mm
+                biggest = print_mm * (plate["scale"] if p is printer and plate is not None else plate_fit(mm_body, p)["scale"])
+                return work_mm * float(grown["holdsAtScale"]) * ratio, biggest, holds_share(grown.get("holdCurve"), biggest / work_mm / ratio)
+
+            hold_mm, max_mm, share = option(printer)
+            if hold_mm <= max_mm:
+                text = f"printed at a height of {np.ceil(hold_mm):g} mm or more, the walls hold as modelled: nothing needs thickening"
+            else:  # one way out named, not a row of shares: the one that fits whole, else the one that comes closest
+                text = "printing bigger won't replace the thickening"
+                if printer.name == "fdm":
+                    others = [(f"a {n:g} mm nozzle", option(printer_for("fdm", n))) for n in (0.25,) if n < (printer.nozzle_mm or 0.4)]
+                    others.append(("resin", option(PRINTERS["resin"])))
+                    whole = [(name, o) for name, o in others if o[0] <= o[1]]
+                    if whole:
+                        name, o = whole[0]
+                        text += f"; with {name} the walls hold as modelled from a height of {np.ceil(o[0]):g} mm"
+                    else:
+                        name, o = max(others, key=lambda no: no[1][2])
+                        text += f"; {name} comes closest: {o[2] * 100:.0f} % of it holds as modelled at {np.floor(o[1]):g} mm high"
+            steps.append(text)
+            if thin is not None:
+                thin["holdsFromHeightMm"], thin["holdsShareAtMax"] = round(hold_mm, 1), round(share, 3)
+        except Exception as exc:  # a report extra: never worth failing the print for
+            print(f"print size for the walls not checked: {exc}")
     timings["thickness"] = round(time.time() - t, 1)
     t = time.time()
 
