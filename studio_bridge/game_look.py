@@ -123,6 +123,19 @@ def _load(path: Path, tex: int = TEX) -> dict[str, Any]:
         raise ValueError("could not read the model's geometry")
     V, F = np.vstack(verts), np.vstack(faces)
     UV = np.vstack(uvs)
+    N, owner, C = np.vstack(normals), np.concatenate(owner), np.vstack(cols) if coloured else None
+    # A triangle with a corner at no real place (NaN, infinity) is not part of the model: the repair drops it from the
+    # cut (repair.mjs dropBroken), and read here as it is, it drew NaN pixels and made the bounds NaN (nan_inf,
+    # 2026-12-04). Its corners go too, so the bounds and the frames read the model alone.
+    real = np.isfinite(V[F]).all(axis=(1, 2))
+    if not real.all():
+        F, owner = F[real], owner[real]
+        used = np.unique(F)
+        V, N, UV = V[used], N[used], UV[used]
+        C = None if C is None else C[used]
+        F = np.searchsorted(used, F)
+        if not len(F):
+            raise ValueError("could not read the model's geometry")
     # A tangent frame per face from the UVs, as a viewer builds one for a file without tangents.
     p, t = V[F], UV[F]
     e1, e2 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
@@ -131,8 +144,7 @@ def _load(path: Path, tex: int = TEX) -> dict[str, Any]:
     det = np.where(np.abs(det) < 1e-12, 1e-12, det)
     T = (e1 * d2[:, 1:2] - e2 * d1[:, 1:2]) / det[:, None]
     B = (e2 * d1[:, 0:1] - e1 * d2[:, 0:1]) / det[:, None]
-    return {"V": V, "F": F, "N": np.vstack(normals), "UV": UV, "owner": np.concatenate(owner), "mats": mats, "T": T, "B": B,
-            "C": np.vstack(cols) if coloured else None}
+    return {"V": V, "F": F, "N": N, "UV": UV, "owner": owner, "mats": mats, "T": T, "B": B, "C": C}
 
 
 def _sample(img, uv, smooth: bool = False):
@@ -259,6 +271,17 @@ def _inner_edges(seen, depth, d, right, up, pixel: float):
     return off
 
 
+def _times(factor, texture):
+    """A glTF colour factor (linear) times a texture read as sRGB (None: no texture), as sRGB."""
+    import numpy as np
+
+    factor = np.asarray(factor, np.float32)
+    if texture is not None and (factor == 1).all():
+        return texture
+    lin = factor if texture is None else factor * np.where(texture <= 0.04045, texture / 12.92, ((texture + 0.055) / 1.055) ** 2.4)
+    return np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.clip(lin, 0, 1) ** (1 / 2.4) - 0.055).astype(np.float32)
+
+
 def _shade(m: dict[str, Any], origins, d, up, right, facing, smooth: bool = False) -> tuple[Any, dict[str, Any], Any]:
     """Rays from `origins` along d: which meet a face turned towards the view, the three colours where they do, and
     with `smooth` (textures filtered, see _sample) the depth along d and the face's normal there (else None)."""
@@ -288,11 +311,13 @@ def _shade(m: dict[str, Any], origins, d, up, right, facing, smooth: bool = Fals
         sel = m["owner"][f] == i
         if not sel.any():
             continue
-        albedo[sel] = mat["factor"]
+        # glTF's factors are linear, the textures as read here sRGB: the colour is factor x texture in linear light,
+        # drawn as sRGB. Taken as sRGB, a colour given by its factor alone came out far too dark (NegativeScaleTest's
+        # blue 23,46,163 against 84,117,210 in any engine), and its right bake was judged 51 % off (2026-12-04).
+        # A factor of 1 (most models) leaves the texture as it is.
+        albedo[sel] = _times(mat["factor"], _sample(mat["base"], uv[sel], smooth) if mat["base"] is not None else None)
         if mat["glowFactor"].any():
-            glow[sel] = mat["glowFactor"] * (_sample(mat["glow"], uv[sel], smooth) if mat["glow"] is not None else 1)
-        if mat["base"] is not None:
-            albedo[sel] *= _sample(mat["base"], uv[sel], smooth)
+            glow[sel] = _times(mat["glowFactor"], _sample(mat["glow"], uv[sel], smooth) if mat["glow"] is not None else None)
         metal[sel], rough[sel] = mat["metal"], mat["rough"]
         if mat["mr"] is not None:
             mr = _sample(mat["mr"], uv[sel], smooth)

@@ -4,7 +4,7 @@
 // triangles are dropped, and triangles with a corner at no real place (NaN, infinity); images whose label names another format than their bytes are relabelled. Run first by
 // game_prep (tools_ops.py), so the search for hidden faces, the cut, the bake and the look check all see the
 // mended model, as mesh tools do (Blender's Recalculate Outside, CGAL's repair before processing).
-// Writes <out.glb> only when it mended something; prints {before, relabelled, broken, duplicates, stitched, turned, wrote} as
+// Writes <out.glb> only when it mended something; prints {before, relabelled, broken, normals, duplicates, stitched, turned, wrote} as
 // JSON, `before` being the original as the user uploaded it. A file it can't read, or one with no surface left (no triangles,
 // or only flat ones: lines, points), exits 3 with the reason on stderr: there is nothing for the tools to work on.
 import { ImageUtils, Logger, NodeIO } from "@gltf-transform/core";
@@ -69,6 +69,56 @@ function dropBroken(doc) {
     }
   }
   return dropped;
+}
+
+/**
+ * Normals at no real direction (NaN, infinity, zero length) made new from the faces around the vertex, weighed by
+ * their area, as an engine or Blender makes missing normals: carried on, such a normal drew the spot black in an
+ * engine and NaN pixels in the judge (nan_inf, 2026-12-04). Tangents with such a value are dropped whole: an engine
+ * makes them from the normals and UVs (glTF 3.7.2.1, MikkTSpace). Returns how many normals were made new.
+ */
+function mendNormals(doc) {
+  let mended = 0;
+  for (const mesh of doc.getRoot().listMeshes()) {
+    for (const prim of mesh.listPrimitives()) {
+      const tangent = prim.getAttribute("TANGENT");
+      if (tangent && !tangent.getArray().every(Number.isFinite)) prim.setAttribute("TANGENT", null);
+      const normal = prim.getAttribute("NORMAL");
+      const position = prim.getAttribute("POSITION");
+      if (prim.getMode() !== TRIANGLES || !normal || !position) continue;
+      const n = Float32Array.from(normal.getArray());
+      const bad = new Uint8Array(normal.getCount());
+      let any = false;
+      for (let v = 0; v < bad.length; v++) {
+        const [x, y, z] = [n[v * 3], n[v * 3 + 1], n[v * 3 + 2]];
+        if (!(Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) || x * x + y * y + z * z === 0) bad[v] = any = 1;
+      }
+      if (!any) continue;
+      const pos = position.getArray();
+      const idx = prim.getIndices()?.getArray() ?? Uint32Array.from({ length: position.getCount() }, (_, i) => i);
+      const sum = new Float64Array(n.length);
+      for (let t = 0; t + 2 < idx.length; t += 3) {
+        const [a, b, c] = [idx[t], idx[t + 1], idx[t + 2]];
+        if (!(bad[a] || bad[b] || bad[c])) continue;
+        const u = [pos[b * 3] - pos[a * 3], pos[b * 3 + 1] - pos[a * 3 + 1], pos[b * 3 + 2] - pos[a * 3 + 2]];
+        const w = [pos[c * 3] - pos[a * 3], pos[c * 3 + 1] - pos[a * 3 + 1], pos[c * 3 + 2] - pos[a * 3 + 2]];
+        const f = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]; // length = 2 x area
+        for (const v of [a, b, c]) if (bad[v]) for (let k = 0; k < 3; k++) sum[v * 3 + k] += f[k];
+      }
+      for (let v = 0; v < bad.length; v++) {
+        if (!bad[v]) continue;
+        const length = Math.hypot(sum[v * 3], sum[v * 3 + 1], sum[v * 3 + 2]);
+        // no face with an area around it: no direction to take, up stands in (the vertex draws nothing visible)
+        const [x, y, z] = length > 0 ? [sum[v * 3] / length, sum[v * 3 + 1] / length, sum[v * 3 + 2] / length] : [0, 1, 0];
+        n[v * 3] = x;
+        n[v * 3 + 1] = y;
+        n[v * 3 + 2] = z;
+        mended++;
+      }
+      normal.setArray(n);
+    }
+  }
+  return mended;
 }
 
 /** Whether any triangle is left that has an area: a model of lines, points, flat triangles or nothing has no surface. */
@@ -488,10 +538,11 @@ for (const ext of doc.getRoot().listExtensionsUsed()) {
 }
 await doc.transform(dedup(), weld());
 const broken = dropBroken(doc); // first: every step below measures with the corners
+const normals = mendNormals(doc);
 if (!hasSurface(doc)) refuse("the model has no surface to work on: no triangles, or only flat ones (lines, points)");
 const duplicates = dropDuplicates(doc); // first: a copy would make its edges look shared by three
 const stitched = stitchTJunctions(doc);
 const turned = orientOutward(doc);
-const wrote = relabelled + broken + duplicates + stitched + turned > 0;
+const wrote = relabelled + broken + normals + duplicates + stitched + turned > 0;
 if (wrote) await io.write(output, doc);
-console.log(JSON.stringify({ before, relabelled, broken, duplicates, stitched, turned, wrote }));
+console.log(JSON.stringify({ before, relabelled, broken, normals, duplicates, stitched, turned, wrote }));

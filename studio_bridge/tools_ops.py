@@ -708,6 +708,19 @@ class _Reference:
         from scipy.spatial import cKDTree
 
         self.ov, self.of, self.on, self.moved = original
+        # The shape is measured at points, the shading by each face's own corner normals: weld corners at the same
+        # spot into one point (exact, nothing rounded), keep the normals by face corner, and give each of the
+        # file's vertices its point's result back (`unweld`). A flat-shaded file has three corners per point (its
+        # normals differ face to face): sphere_5M, 5.2M triangles, 15.7M vertices for 2.6M points, kept them all
+        # here and in meshlab, 11.7 GB (2026-12-04). A smooth mesh welds only its UV seams.
+        self.face_normals = self.on[self.of]
+        del self.on
+        positions = np.ascontiguousarray(self.ov)
+        _, first, self.unweld = np.unique(positions.view(np.dtype((np.void, positions.itemsize * 3))).ravel(),
+                                          return_index=True, return_inverse=True)
+        keep = np.sort(first)  # in the file's order, so a model with nothing to weld is measured as before
+        self.unweld = np.searchsorted(keep, first)[self.unweld.ravel()]
+        self.ov, self.of = self.ov[keep], self.unweld[self.of]
         self.size = float((self.ov.max(0) - self.ov.min(0)).max()) or 1.0
         self.mesh = pymeshlab.Mesh(self.ov, self.of)
         self.tri = self.ov[self.of]
@@ -815,6 +828,7 @@ class _Reference:
             # How much of the new surface stands off that far (% of its points): a round can mend these and
             # still leave the worst spot where it was (the snowman's, a part gone), and then only this shows it.
             shape["offPct"] = round(100 * float(far.mean()), 3)
+            lost = lost[self.unweld]  # back to the file's vertices
 
         # Points spread over the new surface by area, with the normal the light sees there.
         count = 50_000
@@ -842,7 +856,7 @@ class _Reference:
         face = near[np.arange(count), best]
         at = closest.reshape(count, k, 3)[np.arange(count), best]
         o_bary = trimesh.triangles.points_to_barycentric(self.tri[face], at)[:, :, None]
-        old = (self.on[self.of[face]] * o_bary).sum(1)
+        old = (self.face_normals[face] * o_bary).sum(1)
 
         cos = np.einsum("nd,nd->n", seen, old) / (np.linalg.norm(seen, axis=1) * np.linalg.norm(old, axis=1)).clip(1e-12)
         angle = np.degrees(np.arccos(cos.clip(-1, 1)))
@@ -1296,17 +1310,21 @@ def _blender() -> str | None:
     return os.getenv("BLENDER_BIN") or shutil.which("blender")
 
 
-def _without_skin(path: Path) -> Path:
-    """A copy of the model for Blender to read without its skin; the file itself when it has none. Blender's
+def _without_skin(path: Path, labelled: bool = False) -> Path:
+    """A copy of the model for Blender to read without its skin; the file itself when it has none (and not `labelled`). Blender's
     importer moves a skinned mesh into its bind pose, and wherever that isn't the file's own axes graft.mjs can't
     find the triangles it baked (CesiumMan exported from Blender: 0 of 300, so no budget could be baked). Without
     the skin every vertex stays where the file has it: the model at rest. CesiumMan 2000, fox 300 and BrainStem
     15000 bake level with their bind pose (0 and 0, 10.47 and 10.51, 6.25 and 6.27% off, 2026-11-05)."""
     gltf = _glb_json(path)
-    if not any("skin" in node for node in gltf.get("nodes", [])):
+    if not labelled and not any("skin" in node for node in gltf.get("nodes", [])):
         return path
-    for node in gltf["nodes"]:
+    for node in gltf.get("nodes", []):
         node.pop("skin", None)
+    # `labelled`: each mesh named by its place in the file, so graft.mjs finds a triangle among its own mesh's baked
+    # corners (meshes of one shape took each other's UVs, NegativeScaleTest 2026-12-04). Blender keeps a mesh's name.
+    for i, mesh in enumerate(gltf.get("meshes", []) if labelled else []):
+        mesh["name"] = f"polylab_light_mesh_{i}"
     body = json.dumps(gltf, separators=(",", ":")).encode()
     body += b" " * (-len(body) % 4)
     with open(path, "rb") as fh:
@@ -1396,7 +1414,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     fd, name = tempfile.mkstemp(suffix=".glb")
     os.close(fd)
     baked = Path(name)
-    heavy_copy, light_copy = _without_skin(plain), _without_skin(out_path)
+    heavy_copy, light_copy = _without_skin(plain), _without_skin(out_path, labelled=True)
     both = light_copy
     heavy_both = heavy_copy
     try:
@@ -1470,7 +1488,10 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
 # picture differs at a glance (game_look.noticeablePct). That reproduces all six marks: camera, drill and
 # watch 20k, mech and scorpion 35k, the sword untouched. With normal-map baking the floor should come down.
 AUTO_FLOOR_TRIS = 20000
-AUTO_BUDGETS = (20000, 35000, 42000, 50000, 60000, 75000, 100000, 150000, 200000)
+# 27k: from the floor up no step is over x1.35 (35k -> 42k -> ... are x1.2-1.33), where 20k -> 35k was x1.75: a model
+# whose 20k cut failed went to 35k with nothing between (ABeautifulGame: 17.6k too tangled, then 31.3k, 2026-12-04).
+# The marks by eye stand: 27k only gives a pick between two rungs already judged.
+AUTO_BUDGETS = (20000, 27000, 35000, 42000, 50000, 60000, 75000, 100000, 150000, 200000)
 NOTICEABLE_OK_PCT = 5.5
 
 # What looked crumpled under 20k was the shading, not the outline: camera and drill at 10k differ in 1-2% of
@@ -1878,6 +1899,8 @@ def _mended(in_path: Path) -> dict[str, Any] | None:
         steps.append(f"read {result['relabelled']} textures by their content: the file named the wrong image format for them (as Godot and browsers do)")
     if result.get("broken"):
         steps.append(f"removed {result['broken']} triangles with a corner at no real place (a coordinate that is NaN or infinite: glTF forbids it, nothing can draw it)")
+    if result.get("normals"):
+        steps.append(f"made {result['normals']} normals new from the faces around them (they pointed nowhere: NaN, infinite or zero, which an engine draws black)")
     if result.get("duplicates"):
         steps.append(f"removed {result['duplicates']} duplicate triangles (the same triangle twice: it flickers in an engine and spends the budget)")
     if result["stitched"]:

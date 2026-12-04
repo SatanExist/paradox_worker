@@ -42,19 +42,19 @@ for (const mesh of doc.getRoot().listMeshes()) {
 }
 const GRID = 1e-5 * (span || 1);
 
-function bakedTriangles(axes) {
-  const at = new Float64Array(total * 3);
+function bakedTriangles(axes, from = 0, to = total) {
+  const at = new Float64Array((to - from) * 3); // corner c at (c - from)
   const cells = new Map();
-  for (let c = 0; c < total; c++) {
+  for (let c = from; c < to; c++) {
     const b = data.subarray(c * STRIDE, c * STRIDE + 3);
     const p = axes(b[0], b[1], b[2]);
-    at.set(p, c * 3);
+    at.set(p, (c - from) * 3);
     if (c % 3) continue; // a triangle is filed under its first corner
     const key = p.map((v) => Math.round(v / GRID)).join(",");
     if (!cells.has(key)) cells.set(key, []);
     cells.get(key).push(c / 3);
   }
-  return { at, cells };
+  return { at, cells, from };
 }
 
 // A needle's two near corners both fall within reach of one baked corner, so each point is given its own. The
@@ -65,7 +65,10 @@ const ORDERS = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1], [1, 0, 2], [2, 1, 0]
  * flat is two triangles on the same three points, facing apart: the one facing the same way is taken, or it would get
  * the other side's normals and texture (pairs.mjs keeps both through Blender). */
 function findTriangle(found, points) {
-  const close = (corner, p) => Math.abs(found.at[corner * 3] - p[0]) + Math.abs(found.at[corner * 3 + 1] - p[1]) + Math.abs(found.at[corner * 3 + 2] - p[2]) <= 3 * GRID;
+  const close = (corner, p) => {
+    const at = (corner - found.from) * 3;
+    return Math.abs(found.at[at] - p[0]) + Math.abs(found.at[at + 1] - p[1]) + Math.abs(found.at[at + 2] - p[2]) <= 3 * GRID;
+  };
   let turned = null;
   for (const p0 of points) {
     const [i, j, k] = p0.map((v) => Math.round(v / GRID));
@@ -102,6 +105,24 @@ const place = (() => {
   }
   if (best.hits < 0.9 * best.tried) throw new Error(`the baked mesh doesn't line up with the model (${best.hits} of ${best.tried} triangles found)`);
   return best;
+})();
+
+// Each mesh's triangles are looked for among its own baked corners only. Meshes of the same shape (the three spheres
+// of NegativeScaleTest, wheels, bolts) have corners at the same places, and looked for among all, a triangle took
+// another mesh's UVs: dark patches on the white sphere, light ones on the dark (2026-12-04). tools_ops._bake names the
+// light meshes by their place in the file before Blender reads them; a bake without those names is looked up whole.
+const own = (() => {
+  const LABEL = /^polylab_light_mesh_(\d+)(\.\d+)?$/;
+  if (!meshes.every((m) => LABEL.test(m.name))) return null;
+  const blocks = new Map();
+  let from = 0;
+  for (const m of meshes) {
+    const index = Number(LABEL.exec(m.name)[1]);
+    if (blocks.has(index)) throw new Error(`mesh ${index} came back from the bake twice`);
+    blocks.set(index, bakedTriangles(place.axes, from, from + m.corners));
+    from += m.corners;
+  }
+  return blocks;
 })();
 
 /** A new accessor like `accessor`, holding its elements in the order `pick` gives (old vertex per new one). */
@@ -162,7 +183,9 @@ if (material && specular) material.setExtension("KHR_materials_specular", specul
 let corners = 0;
 let vertices = 0;
 let dropped = 0;
-for (const mesh of doc.getRoot().listMeshes()) {
+for (const [meshIndex, mesh] of doc.getRoot().listMeshes().entries()) {
+  // a mesh no node draws was not baked: looked up whole, as before, and dropped by prune below
+  const found = own?.get(meshIndex) ?? place.found;
   for (const prim of mesh.listPrimitives()) {
     if (prim.getMode() !== TRIANGLES || !prim.getIndices()) continue;
     const idx = prim.getIndices().getArray();
@@ -174,7 +197,7 @@ for (const mesh of doc.getRoot().listMeshes()) {
     const indices = [];
     for (let c = 0; c + 2 < idx.length; c += 3) {
       const points = [0, 1, 2].map((k) => pos.getElement(idx[c + k], []));
-      const hit = findTriangle(place.found, points);
+      const hit = findTriangle(found, points);
       if (!hit) {
         const [p, q, r] = points;
         const cross = [(q[1] - p[1]) * (r[2] - p[2]) - (q[2] - p[2]) * (r[1] - p[1]), (q[2] - p[2]) * (r[0] - p[0]) - (q[0] - p[0]) * (r[2] - p[2]), (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])];

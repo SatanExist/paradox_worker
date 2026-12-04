@@ -694,11 +694,66 @@ if (converted) {
   steps.push(`${converted} WebP/AVIF textures saved as JPEG/PNG: game engines' importers may not read WebP`);
 }
 
+/**
+ * Where "on the floor" is measured from when GPU instancing places copies: the middle of all copies on X/Z, the lowest
+ * point of any at Y. gltf-transform's bounds read the mesh at its node only, which glTF does not draw when the node
+ * places copies (EXT_mesh_gpu_instancing): SimpleInstancing's 125 cubes spread over 0..10 were centred on one cube,
+ * the whole grid moved 5 off the middle (2026-12-04). Null without instancing: the library's own bounds then.
+ */
+function drawnPivot(scene) {
+  let instanced = false;
+  scene.traverse((node) => { if (node.getMesh() && copies(node) > 1) instanced = true; });
+  if (!instanced) return null;
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  const take = (m, positions) => {
+    for (let i = 0; i < positions.length; i += 3) {
+      const [x, y, z] = [positions[i], positions[i + 1], positions[i + 2]];
+      for (let k = 0; k < 3; k++) {
+        const v = m[k] * x + m[4 + k] * y + m[8 + k] * z + m[12 + k];
+        lo[k] = Math.min(lo[k], v);
+        hi[k] = Math.max(hi[k], v);
+      }
+    }
+  };
+  const times = (a, b) => { // column-major 4x4
+    const out = new Array(16).fill(0);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) out[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
+    return out;
+  };
+  const compose = (t, q, sc) => { // translation, rotation (x, y, z, w), scale -> column-major
+    const [x, y, z, w] = q;
+    const r = [1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w),
+      2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+      2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)];
+    return [r[0] * sc[0], r[1] * sc[0], r[2] * sc[0], 0, r[3] * sc[1], r[4] * sc[1], r[5] * sc[1], 0,
+      r[6] * sc[2], r[7] * sc[2], r[8] * sc[2], 0, t[0], t[1], t[2], 1];
+  };
+  scene.traverse((node) => {
+    const mesh = node.getMesh();
+    if (!mesh) return;
+    const world = node.getWorldMatrix();
+    const positions = mesh.listPrimitives().map((p) => p.getAttribute("POSITION")?.getArray()).filter(Boolean);
+    const instanced = node.getExtension("EXT_mesh_gpu_instancing");
+    const n = copies(node);
+    const read = (name, fallback) => {
+      const a = instanced?.getAttribute(name);
+      return (i) => (a ? a.getElement(i, []) : fallback);
+    };
+    const [T, R, S] = [read("TRANSLATION", [0, 0, 0]), read("ROTATION", [0, 0, 0, 1]), read("SCALE", [1, 1, 1])];
+    for (let i = 0; i < n; i++) {
+      const m = instanced ? times(world, compose(T(i), R(i), S(i))) : world;
+      for (const p of positions) take(m, p);
+    }
+  });
+  return [(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2];
+}
+
 // On the floor: centred on X/Z, lowest point at Y=0 (glTF is Y up, metres).
 await doc.transform(prune());
 const scene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0];
 const lowBefore = getBounds(scene).min;
-await doc.transform(center({ pivot: "below" }));
+await doc.transform(center({ pivot: drawnPivot(scene) ?? "below" }));
 const lowAfter = getBounds(scene).min;
 steps.push("placed on floor");
 // TRELLIS, TripoSR, Step1X and Hi3DGen name their root node "world", trimesh's own name for the base
