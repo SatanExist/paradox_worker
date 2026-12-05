@@ -2525,6 +2525,52 @@ def _wall_moves(V, F, near, target, lo, seen_too, draft=False, meet=0.0, leaf_to
     return {"x": x, "info": info, "tf": tf, "t1": t1, "cancel": cancel}
 
 
+def _no_poke(V, F, x):
+    """Each moved vertex stops before it comes out the far side of other material: a move is cut back where it
+    would, as contact handling cuts a step at first contact (Bridson et al. 2002, IPC 2020), here one ray per
+    vertex along its move. A side is hidden often because another sheet lies just over it: trellis2_bust's plates
+    have a second skin 0.2-0.4 mm under them, that skin took the whole shortfall (0.6-0.8 mm) and went through the
+    plate, out as ragged patches on the seen surface (7.3 % of moved vertices, 0.14 mm past it at the median,
+    0.57 at worst). Going into the other sheet is kept, up to THICKEN_MARGIN_MM short of its far side: the slit
+    fills and the two grow together; stopping at the sheet's near side instead gave the same look and no more
+    strength (bust: seen bulges 0.1 mm out, by openness, 3.97 -> 1.14 % both; PrusaSlicer plastic 0.1 mm past the
+    seen surface 10.9 -> 7.6 %, cover of the hidden surface 99.6 -> 99.5 %, 84.55 -> 84.40 g). A move inward
+    stops the same short of its own wall's far side. Edge-edge crossings between vertices are not looked at.
+    Returns (x, how many vertices were cut back)."""
+    import igl.embree
+    import numpy as np
+    import trimesh
+
+    L = np.linalg.norm(x, axis=1)
+    moved = np.nonzero(L > 0)[0]
+    if not len(moved):
+        return x, 0
+    vn = np.asarray(trimesh.Trimesh(V, F, process=False).vertex_normals, np.float64)
+    ei = igl.embree.EmbreeIntersector()
+    ei.init(np.asfortranarray(V, np.float32), np.asfortranarray(F, np.int32), True)
+    eps = 2e-3  # off the start, so the ray doesn't hit the vertex's own faces
+    cap = L.copy()
+    for i in moved:
+        d = x[i] / L[i]
+        f, t, _, _ = ei.intersectRay_first((V[i] + d * eps).astype(np.float32), d.astype(np.float32))
+        if f < 0:
+            continue
+        t1 = t + eps
+        if d @ vn[i] < 0:  # inward: inside its own wall
+            cap[i] = min(L[i], max(t1 - THICKEN_MARGIN_MM, 0.0))
+            continue
+        if L[i] <= t1:
+            continue
+        g, s, _, _ = ei.intersectRay_first((V[i] + d * (t1 + eps)).astype(np.float32), d.astype(np.float32))
+        t2 = t1 + s + eps if g >= 0 else t1
+        cap[i] = min(L[i], max(t2 - THICKEN_MARGIN_MM, t1))
+    del ei
+    cut = cap < L
+    x = x.copy()
+    x[cut] *= (cap[cut] / L[cut])[:, None]
+    return x, int(cut.sum())
+
+
 def _tapered(s, faces, th, meet, stub=0.0):
     """Which of the thin `faces` (thickness `th`) of mesh `s` are a tapered edge, as a blade's: thin only because
     it narrows to a rim, thicker the farther in. Thickening can't help there (the two sides meet at the rim and
@@ -2881,6 +2927,7 @@ def thicken(m, printer: Printer, log: Log, seen_too: bool = True):
         return m, None
     x, info, tf = got["x"], got["info"], got["tf"]
     t1 = got["t1"]
+    x, info["stoppedShort"] = _no_poke(V, F, x)
     # no growing through the table: on trellis2_chest walls under the flat bottom lifted it, 702 -> 295 mm2 on the bed
     moved = V + x
     moved[:, 1] = np.maximum(moved[:, 1], V[:, 1].min())
