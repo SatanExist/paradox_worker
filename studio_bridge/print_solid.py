@@ -2752,7 +2752,11 @@ def _grown_union(body, V0, F, X, log: Log):
             g = mf.Manifold.batch_boolean([g] + solids[i:i + JOIN_CHUNK], mf.OpType.Add)
             g.status()  # the union is lazy: made now, so the chunk's solids can go
             solids[i:i + JOIN_CHUNK] = [None] * len(solids[i:i + JOIN_CHUNK])
-        g = g.simplify(THICKEN_TOLERANCE_MM - first).to_mesh64()
+        # Marked original before its simplify: Manifold keeps each triangle's source mesh and does not join faces
+        # where the source changes, so the join's cuts along the body/layer seams (edges under 0.001 mm, 28.6k left
+        # on trellis2_chest_low) survived the simplify, and the exported smooth normals turned to stars round them
+        # (4707 seen faces off by > 60 deg, 326 after; the repair alone has 152). Manifold's own advice (AsOriginal).
+        g = g.as_original().simplify(THICKEN_TOLERANCE_MM - first).to_mesh64()
         return trimesh.Trimesh(np.array(g.vert_properties[:, :3], np.float64), np.array(g.tri_verts, np.int64), process=False)
 
     # When it fits, one union of the whole moved surface, simplified first (the flat parts need none of the cut's
