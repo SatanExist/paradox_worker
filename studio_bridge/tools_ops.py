@@ -1398,8 +1398,11 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     too (bake.py), for the far LOD levels' small textures. `height`: also a height map for parallax (bake.py), returned
     as info["height"] with its file ("path", the caller's to keep or delete) and the depth Godot's parallax wants.
     `far`: how far the cut stands off the original at most, as a share of its size: holes the rays left empty are baked
-    again with longer ones, up to that (bake.py, far). The kept bake's rays are cast by tools_node/bake.mjs, Blender only
-    unwraps; the height map, the quick bakes and what _blender_bakes names are Blender's whole."""
+    again with longer ones, up to that (bake.py, far). The rays are cast by tools_node/bake.mjs, Blender only unwraps;
+    the height map and what _blender_bakes names are Blender's whole. The quick bakes went to bake.mjs too (2026-12-07):
+    on 17 search looks over 11 models (dog to statue) the judge's verdict was the same every time, its numbers within
+    0.05 but the statue's 6.75 -> 6.32 (both under 7), and a look took half the time (882 -> 422 s in all). Whole auto
+    jobs on a quiet PC: dog 195 -> 173 s, mech 174 -> 155, bust 216 -> 194; the same rungs looked at, the same bytes out."""
     turned = steps = None
     if not quick:
         from studio_bridge.game_steps import load_original, smooth_steps
@@ -1421,7 +1424,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
         if not quick:
             both, heavy_both = _both_sides(light_copy, sheets=True), _both_sides(heavy_copy)
         normal_only = not _has_colour(_glb_json(in_path))
-        own = not quick and not height and _blender_bakes(_glb_json(heavy_both), normal_only) is None
+        own = not height and _blender_bakes(_glb_json(heavy_both), normal_only) is None
         settings = {"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": normal_only,
                     **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}),
                     **({"height": True} if height else {}), **({"far": far} if far and not quick else {}), **({"unwrapOnly": True} if own else {})}
