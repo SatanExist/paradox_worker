@@ -1445,7 +1445,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
         if own:
             info["seconds"] = round(time.monotonic() - started, 1)  # with the unwrap
         grafted = subprocess.run(
-            [shutil.which("node") or "node", str(TOOLS_NODE / "graft.mjs"), str(out_path), str(work), str(baked)],
+            [shutil.which("node") or "node", str(TOOLS_NODE / "graft.mjs"), str(out_path), str(work), str(baked), *(["quick"] if quick else [])],
             capture_output=True,
             text=True,
             timeout=600,

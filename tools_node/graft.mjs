@@ -1,4 +1,4 @@
-// node graft.mjs <low.glb> <bake dir> <out.glb>
+// node graft.mjs <low.glb> <bake dir> <out.glb> [quick]
 // Puts what tools_blender/bake.py baked into the light model itself: its triangle corners get the new UVs
 // and the smooth normals the normal map was baked against, its vertices are split where the new UV
 // seams run, and one material carries the baked maps. Everything else in the file stays as game.mjs left
@@ -13,7 +13,7 @@ import { generateTangents } from "mikktspace";
 import { MeshoptEncoder } from "meshoptimizer";
 import sharp from "sharp";
 
-const [lowPath, bakeDir, outPath] = process.argv.slice(2);
+const [lowPath, bakeDir, outPath, quick] = process.argv.slice(2);
 const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
 const doc = await io.read(lowPath);
 doc.setLogger(new Logger(Logger.Verbosity.ERROR));
@@ -140,10 +140,12 @@ function picked(accessor, pick) {
 // which share a pixel in different channels. The normal map stays PNG, as JPEG's blocks would show up as
 // shading, but packed harder: Blender writes it loosely, and the same pixels took a fifth less room (computer
 // 4.4 -> 3.4 MB). No `effort` there: in sharp it turns on a palette, which moved half the pixels by up to 19.
+// `quick` (a look of the budget search, thrown away after): packed lightly, the same pixels as PNG keeps them all;
+// packing hard took 2.7 of the dog's 4 s here (2026-12-08). The JPEGs stay as they are: their pixels are what is judged.
 async function texture(name, jpeg = false) {
   const png = sharp(readFileSync(join(bakeDir, `${name}.png`))).removeAlpha();
   const image = await (jpeg ? png.jpeg({ quality: 90, chromaSubsampling: "4:4:4", mozjpeg: true })
-    : png.png({ compressionLevel: 9, adaptiveFiltering: true })).toBuffer();
+    : png.png(quick ? { compressionLevel: 1, adaptiveFiltering: false } : { compressionLevel: 9, adaptiveFiltering: true })).toBuffer();
   return doc.createTexture(name).setImage(new Uint8Array(image)).setMimeType(jpeg ? "image/jpeg" : "image/png");
 }
 // How strongly the surface reflects (KHR_materials_specular) is in none of the baked maps, and the new material
