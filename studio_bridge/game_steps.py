@@ -40,7 +40,7 @@ class _Original:
 
         from studio_bridge.game_look import _load
 
-        m = _load(path, 4)
+        m = _load(path, shape_only=True)
         self.V = np.ascontiguousarray(m["V"] + np.asarray(shift, float))
         self.F = np.ascontiguousarray(m["F"], np.int64)
         self.n, _ = _faces(self.V, self.F)

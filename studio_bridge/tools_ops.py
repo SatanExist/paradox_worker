@@ -2176,6 +2176,13 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
             deviation, _ = reference.compare(out_path, result["shift"])
         see = {k: v for k, v in holes.items() if k != "originalFaces"}
 
+    # The shape measuring is done: its copy of the original goes before the bake and the look load their own, or a huge
+    # model sits in memory twice (sphere_5M: 5.2 GB held through the bake, its peak 11 GB, 2026-12-08).
+    import gc
+
+    reference = original = lost = None  # noqa: F841
+    gc.collect()
+
     height = None
     if job.get("forBake"):
         baked = _bake(in_path, out_path, result["shift"], job["textureSize"], fill=bool(params.get("fill")),
@@ -2216,14 +2223,8 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
         report["extraFiles"] = {**(report.get("extraFiles") or {}), "height.png": height.pop("path")}
         after["height"] = height
 
-    # How it looks next to the original from six fixed views, and the picture of it for the page. The
-    # shape measuring is done: let its copy of the original go first, or a huge model sits in memory twice.
-    import gc
-
+    # How it looks next to the original from six fixed views, and the picture of it for the page.
     from studio_bridge.game_look import compare as look
-
-    reference = original = lost = None  # noqa: F841
-    gc.collect()
 
     fd, preview_name = tempfile.mkstemp(suffix=".png")
     os.close(fd)

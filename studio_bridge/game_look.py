@@ -43,8 +43,10 @@ VIEWS = {  # where the camera looks from; the model is Y up
 }
 
 
-def _load(path: Path, tex: int = TEX) -> dict[str, Any]:
-    """Vertices, faces, the file's normals and UVs, per-face material, and per-face tangent frames."""
+def _load(path: Path, tex: int = TEX, shape_only: bool = False) -> dict[str, Any]:
+    """Vertices, faces, the file's normals and UVs, per-face material, and per-face tangent frames. `shape_only`: the
+    vertices and faces alone (the same ones), no materials read and nothing else made: on sphere_5M the rest was 4 GB
+    for a step that needs only the shape (game_steps._Original, 2026-12-08)."""
     import numpy as np
     import trimesh
     from PIL import Image
@@ -53,7 +55,7 @@ def _load(path: Path, tex: int = TEX) -> dict[str, Any]:
 
     plain = _unpacked(path)
     try:
-        scene = trimesh.load(plain, process=False)
+        scene = trimesh.load(plain, process=False, skip_materials=shape_only)
     finally:
         if plain != path:
             try:
@@ -81,8 +83,11 @@ def _load(path: Path, tex: int = TEX) -> dict[str, Any]:
         gv, gf, gn, corner = _as_drawn(geom)
         wv, wf, wn = _in_world(gv, gf, gn, matrix)
         verts.append(wv)
-        normals.append(wn)
         faces.append(wf + offset)
+        if shape_only:
+            offset += len(gv)
+            continue
+        normals.append(wn)
         uv = getattr(geom.visual, "uv", None)
         uvs.append(np.asarray(uv, float)[corner] if uv is not None and len(uv) == len(geom.vertices) else np.zeros((len(gv), 2)))
         # COLOR_0 multiplies the base colour (glTF 3.7.2.1): Unique3D, InstantMesh and TripoSR carry all their colour
@@ -122,6 +127,15 @@ def _load(path: Path, tex: int = TEX) -> dict[str, Any]:
     if not faces:
         raise ValueError("could not read the model's geometry")
     V, F = np.vstack(verts), np.vstack(faces)
+    if shape_only:
+        real = np.isfinite(V[F]).all(axis=(1, 2))
+        if not real.all():  # as below
+            F = F[real]
+            used = np.unique(F)
+            V, F = V[used], np.searchsorted(used, F)
+            if not len(F):
+                raise ValueError("could not read the model's geometry")
+        return {"V": V, "F": F}
     UV = np.vstack(uvs)
     N, owner, C = np.vstack(normals), np.concatenate(owner), np.vstack(cols) if coloured else None
     # A triangle with a corner at no real place (NaN, infinity) is not part of the model: the repair drops it from the
