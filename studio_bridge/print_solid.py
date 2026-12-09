@@ -66,6 +66,9 @@ LEAN_FROM_FACES = 2_000_000  # meshes this big drop their cached tables after ea
 COLLECT_FROM_FACES = 500_000  # and from this size what the stage left is freed at once (see _lean)
 THICKNESS_SAMPLES = 100_000  # surface points the wall thickness is measured at
 THICKNESS_CONE_DEG = 20.0  # six rays round the inward normal at this angle, plus the normal itself
+# a face with solid this far out past it is inside the body, not its surface (see wall_thickness): the join's
+# own tolerance, so seams it simplified a hair apart still count, and a real gap is always wider
+SEAM_PROBE_MM = 0.02
 THIN_SPOT_CELL_MM = 2.0  # thin points closer than this belong to the same spot
 THIN_SPOT_MIN_MM2 = 1.0  # smaller thin spots are tips and needle points, not walls: not reported
 THICKEN_MARGIN_MM = 0.05  # thickened walls come out this much over the minimum, on each side
@@ -2131,13 +2134,25 @@ def wall_thickness(m, seed: int = SEED):
     at 20° round it, always the same six), and the median distance to the wall opposite, the slanted ones
     taken along the normal. A thin plate measures its thickness, a strand its diameter, while a sharp corner
     of a thick block stays thick: the ray goes straight across. `m` is closed, in mm.
+    Only the body's surface counts: faces with solid on both sides are not walls. Manifold's join in thicken
+    (_grown_union) leaves such zero-volume seams where the grown layer meets the body (5 % of trellis2_bust's
+    thickened faces); points sampled on them and rays stopping at them read a thick wall as thin (the bust's
+    thickened surface measured 3.01 % under 0.8 mm, 1.98 % without the seams, 1.53 % against 0.60 % under 0.4).
+    A mesh without them is measured as before, to the bit.
     Returns (points, thickness mm); inf where no ray found the other side."""
+    import igl
     import numpy as np
     import trimesh
 
+    sign = 1.0 if float(m.volume) >= 0 else -1.0
+    out = np.asarray(m.face_normals, np.float64) * sign
+    V, F = np.asarray(m.vertices, np.float64), np.asarray(m.faces, np.int64)
+    seam = igl.fast_winding_number(V, F, np.asarray(m.triangles_center, np.float64) + out * SEAM_PROBE_MM) * sign > 0.5
+    if seam.any():
+        m = trimesh.Trimesh(V, F[~seam], process=False)
+        out = out[~seam]
     pts, fi = trimesh.sample.sample_surface(m, THICKNESS_SAMPLES, seed=seed)
-    inward = -np.asarray(m.face_normals, np.float64)[fi] * (1.0 if float(m.volume) >= 0 else -1.0)
-    return pts, _ray_thickness(m, pts, inward)
+    return pts, _ray_thickness(m, pts, -out[fi])
 
 
 def _ray_thickness(m, pts, inward, ei=None):
@@ -2510,6 +2525,52 @@ def _wall_moves(V, F, near, target, lo, seen_too, draft=False, meet=0.0, leaf_to
     return {"x": x, "info": info, "tf": tf, "t1": t1, "cancel": cancel}
 
 
+def _no_poke(V, F, x):
+    """Each moved vertex stops before it comes out the far side of other material: a move is cut back where it
+    would, as contact handling cuts a step at first contact (Bridson et al. 2002, IPC 2020), here one ray per
+    vertex along its move. A side is hidden often because another sheet lies just over it: trellis2_bust's plates
+    have a second skin 0.2-0.4 mm under them, that skin took the whole shortfall (0.6-0.8 mm) and went through the
+    plate, out as ragged patches on the seen surface (7.3 % of moved vertices, 0.14 mm past it at the median,
+    0.57 at worst). Going into the other sheet is kept, up to THICKEN_MARGIN_MM short of its far side: the slit
+    fills and the two grow together; stopping at the sheet's near side instead gave the same look and no more
+    strength (bust: seen bulges 0.1 mm out, by openness, 3.97 -> 1.14 % both; PrusaSlicer plastic 0.1 mm past the
+    seen surface 10.9 -> 7.6 %, cover of the hidden surface 99.6 -> 99.5 %, 84.55 -> 84.40 g). A move inward
+    stops the same short of its own wall's far side. Edge-edge crossings between vertices are not looked at.
+    Returns (x, how many vertices were cut back)."""
+    import igl.embree
+    import numpy as np
+    import trimesh
+
+    L = np.linalg.norm(x, axis=1)
+    moved = np.nonzero(L > 0)[0]
+    if not len(moved):
+        return x, 0
+    vn = np.asarray(trimesh.Trimesh(V, F, process=False).vertex_normals, np.float64)
+    ei = igl.embree.EmbreeIntersector()
+    ei.init(np.asfortranarray(V, np.float32), np.asfortranarray(F, np.int32), True)
+    eps = 2e-3  # off the start, so the ray doesn't hit the vertex's own faces
+    cap = L.copy()
+    for i in moved:
+        d = x[i] / L[i]
+        f, t, _, _ = ei.intersectRay_first((V[i] + d * eps).astype(np.float32), d.astype(np.float32))
+        if f < 0:
+            continue
+        t1 = t + eps
+        if d @ vn[i] < 0:  # inward: inside its own wall
+            cap[i] = min(L[i], max(t1 - THICKEN_MARGIN_MM, 0.0))
+            continue
+        if L[i] <= t1:
+            continue
+        g, s, _, _ = ei.intersectRay_first((V[i] + d * (t1 + eps)).astype(np.float32), d.astype(np.float32))
+        t2 = t1 + s + eps if g >= 0 else t1
+        cap[i] = min(L[i], max(t2 - THICKEN_MARGIN_MM, t1))
+    del ei
+    cut = cap < L
+    x = x.copy()
+    x[cut] *= (cap[cut] / L[cut])[:, None]
+    return x, int(cut.sum())
+
+
 def _tapered(s, faces, th, meet, stub=0.0):
     """Which of the thin `faces` (thickness `th`) of mesh `s` are a tapered edge, as a blade's: thin only because
     it narrows to a rim, thicker the farther in. Thickening can't help there (the two sides meet at the rim and
@@ -2691,7 +2752,11 @@ def _grown_union(body, V0, F, X, log: Log):
             g = mf.Manifold.batch_boolean([g] + solids[i:i + JOIN_CHUNK], mf.OpType.Add)
             g.status()  # the union is lazy: made now, so the chunk's solids can go
             solids[i:i + JOIN_CHUNK] = [None] * len(solids[i:i + JOIN_CHUNK])
-        g = g.simplify(THICKEN_TOLERANCE_MM - first).to_mesh64()
+        # Marked original before its simplify: Manifold keeps each triangle's source mesh and does not join faces
+        # where the source changes, so the join's cuts along the body/layer seams (edges under 0.001 mm, 28.6k left
+        # on trellis2_chest_low) survived the simplify, and the exported smooth normals turned to stars round them
+        # (4707 seen faces off by > 60 deg, 326 after; the repair alone has 152). Manifold's own advice (AsOriginal).
+        g = g.as_original().simplify(THICKEN_TOLERANCE_MM - first).to_mesh64()
         return trimesh.Trimesh(np.array(g.vert_properties[:, :3], np.float64), np.array(g.tri_verts, np.int64), process=False)
 
     # When it fits, one union of the whole moved surface, simplified first (the flat parts need none of the cut's
@@ -2866,6 +2931,7 @@ def thicken(m, printer: Printer, log: Log, seen_too: bool = True):
         return m, None
     x, info, tf = got["x"], got["info"], got["tf"]
     t1 = got["t1"]
+    x, info["stoppedShort"] = _no_poke(V, F, x)
     # no growing through the table: on trellis2_chest walls under the flat bottom lifted it, 702 -> 295 mm2 on the bed
     moved = V + x
     moved[:, 1] = np.maximum(moved[:, 1], V[:, 1].min())

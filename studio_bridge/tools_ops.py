@@ -567,9 +567,38 @@ def _joined(parts: dict[str, Any]):
     return meshes[0] if len(meshes) == 1 else trimesh.util.concatenate(meshes)
 
 
+FOLD_DEG = 60.0  # three.js's own crease angle (BufferGeometryUtils.toCreasedNormals: PI / 3)
+
+
+def _fold_free_normals(m):
+    """One normal per vertex, faces folded against the rest left out: the area-weighted mean of the faces round the
+    vertex (trimesh's, as before), then the area-weighted mean of only those within FOLD_DEG of it. The union and
+    simplify of thickening leave folds of a few faces (< 0.05 mm, nothing a printer makes); averaged in, they shade a
+    dark dent that isn't in the shape (trellis2_crown: a notch on a stone, gone with flat faces). Splitting the
+    vertices there (three.js's creased normals) shaded the same spots right but drew seams along each split; one
+    normal a vertex keeps the solid's own vertices and faces."""
+    import numpy as np
+
+    V, F = np.asarray(m.vertices, np.float64), np.asarray(m.faces, np.int64)
+    cr = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])  # twice the area, along the normal
+    fn = cr / np.maximum(np.linalg.norm(cr, axis=1, keepdims=True), 1e-300)
+    n0 = np.zeros_like(V)
+    for k in range(3):
+        np.add.at(n0, F[:, k], cr)
+    n0 /= np.maximum(np.linalg.norm(n0, axis=1, keepdims=True), 1e-300)
+    n1 = np.zeros_like(V)
+    for k in range(3):
+        ok = (fn * n0[F[:, k]]).sum(1) > np.cos(np.radians(FOLD_DEG))
+        np.add.at(n1, F[ok, k], cr[ok])
+    none = np.linalg.norm(n1, axis=1) == 0
+    n1[none] = n0[none]
+    return n1 / np.maximum(np.linalg.norm(n1, axis=1, keepdims=True), 1e-300)
+
+
 def _export_print(parts: dict[str, Any], path: Path) -> None:
     """One node per part ("body", "floating"), so the studio can tint the pieces the user may remove.
-    One plain material: a print has no texture, and a clay look shows the shape best."""
+    One plain material: a print has no texture, and a clay look shows the shape best.
+    Normals by _fold_free_normals: plain smooth ones shade the thickening's tiny folds as dents."""
     import numpy as np
     import trimesh
 
@@ -577,6 +606,7 @@ def _export_print(parts: dict[str, Any], path: Path) -> None:
     for name, m in parts.items():
         if m is None:
             continue
+        m = trimesh.Trimesh(m.vertices, m.faces, vertex_normals=_fold_free_normals(m), process=False)
         m.visual = trimesh.visual.TextureVisuals(
             material=trimesh.visual.material.PBRMaterial(
                 baseColorFactor=np.array([200, 196, 188, 255], dtype=np.uint8),

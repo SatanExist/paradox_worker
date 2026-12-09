@@ -9,7 +9,8 @@ run it before every commit that touches a tool.
   python scripts/golden.py --rig           # also auto_rig (needs the local rig tools, slow)
 
 Fingerprints depend on the platform (Blender, numeric libraries), so they are stored per platform:
-scripts/golden/<platform>.json. The models are read from GOLDEN_MODELS (default: the Desktop test set).
+scripts/golden/<platform>.json. The models are read from GOLDEN_MODELS (default D:/golden_models: fixed copies, never
+edited, of the October test set; a Desktop folder got renamed under the old default).
 Exit code: 0 all same, 1 something changed or failed, 2 no fingerprints stored yet for this platform.
 """
 
@@ -27,9 +28,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from studio_bridge.tools_ops import run_operation  # noqa: E402
+from studio_bridge.tools_ops import OPERATIONS, run_operation  # noqa: E402
 
-MODELS = Path(os.environ.get("GOLDEN_MODELS", "C:/Users/Admin/Desktop/game_prep_corpus_НАШИ_РЕЗУЛЬТАТЫ_окт"))
+MODELS = Path(os.environ.get("GOLDEN_MODELS", "D:/golden_models"))
 STORE = ROOT / "scripts" / "golden" / f"{platform.system().lower()}.json"
 
 # (name, operation, model file, params): small models, but every main path of each tool is used once
@@ -45,7 +46,7 @@ RIG_CASES = [
     ("rig_operative", "auto_rig", "hunyuan_operative.glb", {"rigType": "human"}),
 ]
 # report fields that change from run to run on their own (clock time, memory peak, temp paths) are left out of its fingerprint
-VOLATILE = ("sec", "time", "path", "tmp", "waited", "peak")
+VOLATILE = ("sec", "time", "path", "tmp", "waited", "peak", "timings", "stages")  # print reports: seconds per stage; "peak" covers peakGb too
 SECONDS = __import__("re").compile(r"\d+(?:\.\d+)? ?s(?![a-z])")  # "(155 s, 146.0 s of it ...)" in step texts
 
 
@@ -99,6 +100,9 @@ def main() -> int:
     cases = [c for c in CASES + (RIG_CASES if a.rig else []) if c[0].startswith(a.only)]
     new, bad = dict(stored), 0
     for name, op, model, params in cases:
+        if op not in OPERATIONS:  # a branch with only some of the tools (the print line has no game_prep): nothing to check here
+            print(f"{name:20s}        skipped: no {op} in this checkout", flush=True)
+            continue
         t = time.time()
         try:
             fp = fingerprint(op, MODELS / model, params)
