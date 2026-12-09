@@ -976,6 +976,13 @@ def _rays_start(V, F) -> None:
         _RAYS.update(V=V, F=F, centre=V[F].mean(1), span=float(np.linalg.norm(V.max(0) - V.min(0))))
 
 
+def _rays_open(folder: str) -> None:
+    """A ray-casting process's start: the model from the files _seen_faces left in `folder`, mapped, not sent."""
+    import numpy as np
+
+    _rays_start(np.load(os.path.join(folder, "V.npy"), mmap_mode="r"), np.load(os.path.join(folder, "F.npy"), mmap_mode="r"))
+
+
 def _rays_seen(asked):
     """Of the faces asked, each with a direction, (face numbers, direction) pairs, the ones met first at
     their centre from that direction: one cast, one search tree. Sent numbers, not rays, so a process
@@ -1011,18 +1018,38 @@ def _seen_faces(V, F, directions: int):
     fit = int(room // (HIDDEN_PROCESS_BYTES_PER_TRI * max(len(F), 1)))
     workers = min(HIDDEN_PROCESSES, cores, fit) if len(F) >= HIDDEN_PROCESSES_FROM_TRIS else 1
     workers = max(workers, 1)
-    pool = None
+    pool = folder = None
     if workers > 1:
-        try:  # spawn: the same everywhere, and no forking of a process that has threads
-            pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"), initializer=_rays_start, initargs=(V, F))
+        # The model goes to the processes as files they map, as joblib does with big arrays: sent as an argument it went
+        # down the pipe to each in one write of tens of MB, which Windows refuses when memory is short (CPython bpo-3551:
+        # ERROR_NO_SYSTEM_RESOURCES, seen as OSError 22); the process then read a truncated pickle and died, the pool
+        # broke, the processes still starting lost their pipe (WinError 6), and the search went on in this one, 3x slower.
+        folder = tempfile.mkdtemp(prefix="seen-")
+        try:
+            np.save(os.path.join(folder, "V.npy"), np.ascontiguousarray(V))
+            np.save(os.path.join(folder, "F.npy"), np.ascontiguousarray(F))
+            # spawn: the same everywhere, and no forking of a process that has threads
+            pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"), initializer=_rays_open, initargs=(folder,))
         except (OSError, ValueError):
             pool = None
+    # The processes start during the casting and take this process's environment. They cast rays and do no linear
+    # algebra, so OpenBLAS gets one thread there, as joblib's loky gives its workers: with its default of a buffer for
+    # each core, numpy's import alone commits 619 MB a process on a 24-thread machine (8 processes, 5 GB of commit for
+    # nothing; Windows refuses memory once commit is used up, with several jobs at once).
+    blas = os.environ.get("OPENBLAS_NUM_THREADS")
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
     try:
         return _seen_faces_with(V, F, directions, pool, workers)
     finally:
+        if blas is None:
+            os.environ.pop("OPENBLAS_NUM_THREADS", None)
+        else:
+            os.environ["OPENBLAS_NUM_THREADS"] = blas
         _rays_start((), ())  # let the mesh go
         if pool is not None:
             pool.shutdown()
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def _seen_faces_with(V, F, directions: int, pool, workers: int):
@@ -1048,8 +1075,8 @@ def _seen_faces_with(V, F, directions: int, pool, workers: int):
                 for found in pool.map(_rays_seen, [s for s in shares if s]):
                     seen[found] = True
             except (BrokenExecutor, OSError):
-                # A process died (twice, with three heavy jobs at once: a truncated pickle, OSError 22; cause not found).
-                # Here in this process it is slower, and "seen from any direction" comes out the same.
+                # A process died (it can still run out of memory). Here in this process it is slower, and "seen from
+                # any direction" comes out the same.
                 pool = None
         if pool is None:
             seen[_rays_seen(batch)] = True
