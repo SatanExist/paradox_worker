@@ -142,8 +142,9 @@ function picked(accessor, pick) {
 // 4.4 -> 3.4 MB). No `effort` there: in sharp it turns on a palette, which moved half the pixels by up to 19.
 // `quick` (a look of the budget search, thrown away after): packed lightly, the same pixels as PNG keeps them all;
 // packing hard took 2.7 of the dog's 4 s here (2026-12-08). The JPEGs stay as they are: their pixels are what is judged.
-async function texture(name, jpeg = false) {
-  const png = sharp(readFileSync(join(bakeDir, `${name}.png`))).removeAlpha();
+async function texture(name, jpeg = false, grey = false) {
+  let png = sharp(readFileSync(join(bakeDir, `${name}.png`))).removeAlpha();
+  if (grey) png = png.toColourspace("b-w");
   const image = await (jpeg ? png.jpeg({ quality: 90, chromaSubsampling: "4:4:4", mozjpeg: true })
     : png.png(quick ? { compressionLevel: 1, adaptiveFiltering: false } : { compressionLevel: 9, adaptiveFiltering: true })).toBuffer();
   return doc.createTexture(name).setImage(new Uint8Array(image)).setMimeType(jpeg ? "image/jpeg" : "image/png");
@@ -181,6 +182,10 @@ const material = normalOnly
 // A model that gave off light of its own (Rodin's: all its colour is there) keeps its glow, baked too.
 if (material && existsSync(join(bakeDir, "emissive.png"))) material.setEmissiveTexture(await texture("emissive", true)).setEmissiveFactor([1, 1, 1]);
 if (material && specular) material.setExtension("KHR_materials_specular", specular);
+// Ambient occlusion (bake.mjs, P.ao): a texture of its own, one grey channel (glTF reads its red), not in the
+// metal/roughness one's free red: that one is a JPEG, and a channel more there moves the other two's numbers.
+const occlusion = existsSync(join(bakeDir, "occlusion.png")) ? await texture("occlusion", true, true) : null;
+if (material && occlusion) material.setOcclusionTexture(occlusion);
 
 let corners = 0;
 let vertices = 0;
@@ -240,7 +245,7 @@ for (const [meshIndex, mesh] of doc.getRoot().listMeshes().entries()) {
     prim.setAttribute("NORMAL", doc.createAccessor().setType("VEC3").setArray(Float32Array.from(normals)).setBuffer(buffer));
     prim.setAttribute("TEXCOORD_0", doc.createAccessor().setType("VEC2").setArray(Float32Array.from(uvs)).setBuffer(buffer));
     prim.setIndices(doc.createAccessor().setType("SCALAR").setArray(Uint32Array.from(indices)).setBuffer(buffer));
-    if (normalOnly) prim.setMaterial((prim.getMaterial() ?? doc.createMaterial("baked")).setNormalTexture(normalMap));
+    if (normalOnly) prim.setMaterial((prim.getMaterial() ?? doc.createMaterial("baked")).setNormalTexture(normalMap).setOcclusionTexture(occlusion));
     else prim.setMaterial(material);
   }
 }

@@ -58,11 +58,11 @@
  "game_mech_package": {
   "extras": {
    "collision.glb": "172ccbd4bbb7d39784698fce58ff92ed",
-   "godot.zip": "ce62037e133c6225b2d0c571ea50d5f0",
-   "lods.glb": "0188b41c2c185ab2a919fd30f3658167",
+   "godot.zip": "56d52ff7163960e619cd9e0c470b719c",
+   "lods.glb": "583133ec98b0e488739dc618fed66d39",
    "preview.png": "e90bfc404376393ccd89529b2e52fd96"
   },
-  "file": "5d36c8a49e65b99cc415a137d28935a3",
+  "file": "9c1e576439ea9793bd57893fa5212cbd",
   "report": {
    "after.bake.noticeablePct.baked": 0.16,
    "after.bake.noticeablePct.plain": 3.07,
@@ -78,19 +78,19 @@
    "after.deviation.normalMeanDeg": 11.7,
    "after.deviation.normalP95Deg": 50.3,
    "after.deviation.offPct": 0.0,
-   "after.fileMb": 3.5,
+   "after.fileMb": 3.82,
    "after.godot.collisionPieces": 16,
    "after.godot.file": "godot.zip",
-   "after.godot.fileMb": 4.64,
+   "after.godot.fileMb": 5.05,
    "after.godot.scene": "polylab_model/model.tscn",
    "after.godot.switchPx.0": 192.0,
    "after.godot.textureCompression": "BC7",
    "after.lod.file": "lods.glb",
-   "after.lod.fileMb": 4.62,
+   "after.lod.fileMb": 5.04,
    "after.lod.levels.0.level": 0,
    "after.lod.levels.0.textureMaxPx": 1024,
    "after.lod.levels.0.triangles": 19996,
-   "after.lod.levels.1.fileMb": 1.13,
+   "after.lod.levels.1.fileMb": 1.22,
    "after.lod.levels.1.level": 1,
    "after.lod.levels.1.maxScreenPx": 192,
    "after.lod.levels.1.noticeablePct": 3.95,
@@ -125,7 +125,7 @@
    "after.targetTris": 20000,
    "after.textureMaxPx": 1024,
    "after.textureMb": 0.47,
-   "after.textures": 3,
+   "after.textures": 4,
    "after.triangles": 19996,
    "after.vertexCache.after": 1.424,
    "after.vertexCache.before": 1.994,
@@ -153,7 +153,7 @@
    "steps.6": "placed on floor",
    "steps.7": "triangles put in the order a GPU draws fastest (vertex cache misses per triangle 1.994 -> 0.655)",
    "steps.8": "lost details found and kept: 7 spots in 1 rounds, worst spot now 0.7% off",
-   "steps.9": "textures baked from the original onto new UVs: colour, roughness, metalness, normal map (# s)"
+   "steps.9": "textures baked from the original onto new UVs: colour, roughness, metalness, normal map, ambient occlusion (# s)"
   },
   "triangles": 19996
  },

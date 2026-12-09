@@ -1303,6 +1303,12 @@ def _game_mjs(in_path: Path, out_path: Path, job: dict[str, Any]) -> dict[str, A
 
 
 BAKE_LIMIT_S = 900  # Blender and bake.mjs together
+# Ambient occlusion baked into the kept textures (tools_node/bake.mjs): how far its rays look, as a share of the
+# original's box diagonal. Substance's default (a tenth), as engines read glTF's occlusion map (indirect light only).
+# A model that moves (skin or morphs) is baked in one pose: a limb's shadow on the body would stay where the limb has
+# gone, so its rays look no farther than small folds and gaps (3 %). A chosen number: the right way would let only
+# the parts that move together shade each other (by bones), not done yet (2026-12-09).
+AO_FAR, AO_FAR_MOVING = 0.1, 0.03
 
 
 def _blender() -> str | None:
@@ -1428,6 +1434,10 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
         settings = {"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": normal_only,
                     **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}),
                     **({"height": True} if height else {}), **({"far": far} if far and not quick else {}), **({"unwrapOnly": True} if own else {})}
+        if not quick:  # the search's looks are judged without it (game_look draws no occlusion), so they skip it
+            gltf = _glb_json(in_path)
+            moving = gltf.get("skins") or any(p.get("targets") for m in gltf.get("meshes", []) for p in m.get("primitives", []))
+            settings["ao"] = AO_FAR_MOVING if moving else AO_FAR
         files = [str(heavy_both), str(both), str(work)]
         commands = [[_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--", *files, json.dumps(settings)]]
         if own:
@@ -2192,9 +2202,10 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
             steps.append(f"height map baked for parallax: grooves of the original down to {height['depthMm']:g} mm under the light surface "
                          "(white the surface, black the deepest; an engine's parallax reads it, glTF has no place for it, so it comes as height.png)"
                          if height else "no height map: nothing of the original lies under the light surface")
-        steps.append(f"normal map baked from the original onto new UVs, the model's own colours kept ({baked['seconds']:g} s)" if baked.get("normalOnly")
+        ao = ", ambient occlusion" if baked.get("ao") else ""
+        steps.append(f"normal map{ao} baked from the original onto new UVs, the model's own colours kept ({baked['seconds']:g} s)" if baked.get("normalOnly")
                      else f"textures baked from the original onto new UVs: colour, roughness, metalness, normal map"
-                          f"{', glow' if baked.get('glow') or 'emissive' in baked.get('passes', {}) else ''} ({baked['seconds']:g} s)")
+                          f"{', glow' if baked.get('glow') or 'emissive' in baked.get('passes', {}) else ''}{ao} ({baked['seconds']:g} s)")
         missed = baked.get("missedTexels") or [0, 0]
         if missed[0]:
             steps.append(f"bake rays missed {missed[0]} texels: those baked again with longer rays, {missed[1]} still met nothing")

@@ -25,6 +25,13 @@ const LIGHT = 15; // floats a light corner: place 3, ray 3, normal 3, tangent 4,
 const TILT = Math.cos(Math.PI / 6);
 const BAND = 16; // rows a thread takes at a time
 const [REPEAT, CLAMP] = [10497, 33071];
+// Ambient occlusion (P.ao: how far its rays look, as a share of the heavy model's box diagonal), as Substance's "AO from
+// mesh" bakes it by default: rays spread by cosine over the half-sphere around the heavy model's own normal, as far as
+// a tenth of the diagonal, a hit counting less the farther it is (linear); 1 = open, 0 = shut in. Every texel turns
+// the same fixed set of directions by its own fixed angle: no chance in it, the same bytes each time. Tried against
+// rays from the heavy model's vertices, read at the hits like a colour (2026-12-09): the same look, but its time grows
+// with the original (mech, 2 M faces: +73 s against +33), this one's with the texture only.
+const AO_RAYS = 32; // a texel's, shared out over its SUB x SUB places
 
 const shared = (Kind, n) => new Kind(new SharedArrayBuffer(n * Kind.BYTES_PER_ELEMENT));
 
@@ -42,13 +49,13 @@ const gamma = (v) => byte(v <= 0.0031308 ? v * 12.92 : 1.055 * Math.min(1, v) **
 // ---------------------------------------------------------------- a thread: bands of rows until none are left
 
 function work({ job, next }) {
-  const { pos, index, nor, uvs, owner, colours, tang, light, size, reach, backs, normalOnly, maps, mats, far, tri, inside } = job;
+  const { pos, index, nor, uvs, owner, colours, tang, light, size, reach, backs, normalOnly, maps, mats, far, tri, inside, ao, aoFar } = job;
   const bvh = MeshBVH.deserialize(job.bvh, geometry(job), { setIndex: false });
   const ray = new THREE.Ray();
   const fine = size * SUB;
   const LUT = new Float32Array(4097).map((_, i) => linear(i / 4096));
   const lut = (v) => LUT[(v * 4096 + 0.5) | 0];
-  const count = { missed: 0, missedLeft: 0, behind: 0, behindLeft: 0, steep: 0, rays: 0 };
+  const count = { missed: 0, missedLeft: 0, behind: 0, behindLeft: 0, steep: 0, rays: 0, aoRays: 0 };
 
   const tex = [0, 0, 0];
   const at = (i, n, wrap) => {
@@ -175,10 +182,65 @@ function work({ job, next }) {
     for (let k = 0; k < 3; k++) sums[9 + k] += m.glow[k] * (m.glowMap ? lut(tex[k]) : 1);
   };
 
+  // ---- ambient occlusion
+  const hammer = Array.from({ length: AO_RAYS }, (_, j) => { // Hammersley's points, the second by bits turned over
+    let r = 0;
+    for (let b = 1, k = j; k; b++, k >>= 1) r += (k & 1) / 2 ** b;
+    return [(j + 0.5) / AO_RAYS, r];
+  });
+  const hash = (i) => { // a fixed number in [0, 1) for each texel
+    let h = (i ^ 0x9e3779b9) >>> 0;
+    h = Math.imul(h ^ (h >>> 16), 0x85ebca6b) >>> 0;
+    h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+  const g = [0, 0, 0];
+  const aoRay = new THREE.Ray();
+  /** Rays j0..j1 of the set from point p around normal g (both set), the set turned by r: what they found shut. */
+  const shut = (px, py, pz, j0, j1, r) => {
+    // a frame around g (Frisvad's)
+    const [gx, gy, gz] = g;
+    let tx, ty, tz, bx, by, bz;
+    if (gz < -0.9999999) [tx, ty, tz, bx, by, bz] = [0, -1, 0, -1, 0, 0];
+    else {
+      const a = 1 / (1 + gz);
+      const b = -gx * gy * a;
+      [tx, ty, tz, bx, by, bz] = [1 - gx * gx * a, b, -gx, b, 1 - gy * gy * a, -gy];
+    }
+    const lift = aoFar * 1e-3;
+    aoRay.origin.set(px + gx * lift, py + gy * lift, pz + gz * lift);
+    let sum = 0;
+    for (let j = j0; j < j1; j++) {
+      const u = hammer[j][0];
+      const v = (hammer[j][1] + r) % 1;
+      const s = Math.sqrt(u);
+      const [cx, cy, cz] = [s * Math.cos(2 * Math.PI * v), s * Math.sin(2 * Math.PI * v), Math.sqrt(1 - u)];
+      aoRay.direction.set(tx * cx + bx * cy + gx * cz, ty * cx + by * cy + gy * cz, tz * cx + bz * cy + gz * cz);
+      count.aoRays++;
+      const hit = bvh.raycastFirst(aoRay, THREE.DoubleSide, 0, aoFar);
+      if (hit) sum += 1 - hit.distance / aoFar;
+    }
+    return sum;
+  };
+  /** The heavy model's smooth normal (no normal map) at the last hit into g, turned to face d. */
+  const smoothAt = (d) => {
+    if (nor) for (let k = 0; k < 3; k++) g[k] = nor[H.i0 * 3 + k] * H.w0 + nor[H.i1 * 3 + k] * H.w1 + nor[H.i2 * 3 + k] * H.w2;
+    if (!nor || !(g[0] || g[1] || g[2])) {
+      edges();
+      g[0] = e1[1] * e2[2] - e1[2] * e2[1];
+      g[1] = e1[2] * e2[0] - e1[0] * e2[2];
+      g[2] = e1[0] * e2[1] - e1[1] * e2[0];
+    }
+    unit(g);
+    if (g[0] * d[0] + g[1] * d[1] + g[2] * d[2] < 0) for (let k = 0; k < 3; k++) g[k] = -g[k];
+  };
+
   const kept = {};
   const texel = (x, y) => {
     sums.fill(0);
     let got = 0;
+    let [aoSum, aoN] = [0, 0];
+    const turnBy = ao ? hash(y * size + x) : 0;
     let [missed, behind, behindLeft, steep] = [0, 0, 0, 0, 0];
     for (let s = 0; s < SUB * SUB; s++) {
       const sx = x * SUB + (s % SUB);
@@ -231,6 +293,14 @@ function work({ job, next }) {
       }
       for (let k = 0; k < 3; k++) sums[k] += T[k];
       got++;
+      if (ao) {
+        if (colourFromFirst) Object.assign(H, kept); // the place the colour is read from
+        smoothAt(d);
+        const [hx, hy, hz] = [0, 1, 2].map((k) => pos[H.i0 * 3 + k] * H.w0 + pos[H.i1 * 3 + k] * H.w1 + pos[H.i2 * 3 + k] * H.w2);
+        const per = AO_RAYS / (SUB * SUB);
+        aoSum += per - shut(hx, hy, hz, s * per, (s + 1) * per, turnBy);
+        aoN += per;
+      }
       if (normalOnly) continue;
       if (colourFromFirst) Object.assign(H, kept);
       colourAt();
@@ -244,6 +314,7 @@ function work({ job, next }) {
     const i = (size - 1 - y) * size + x; // the picture's rows run from the top, the UVs' from the bottom
     maps.valid[i] = 1;
     for (let k = 0; k < 3; k++) maps.normal[i * 3 + k] = byte((sums[k] / got) * 0.5 + 0.5);
+    if (maps.occlusion) maps.occlusion.fill(byte(aoSum / aoN), i * 3, i * 3 + 3); // linear, as glTF reads it
     if (normalOnly) return;
     for (let k = 0; k < 3; k++) maps.baseColor[i * 3 + k] = gamma(sums[4 + k] / got);
     maps.metallicRoughness[i * 3 + 1] = byte(sums[7] / got);
@@ -363,7 +434,8 @@ async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly }) {
     i0 += n;
   }
 
-  return { pos, index, nor, uvs, colours, mats, owner: mats.length > 1 ? owner : null, extent: Math.max(...high.map((h, k) => h - low[k])) || 1 };
+  return { pos, index, nor, uvs, colours, mats, owner: mats.length > 1 ? owner : null, extent: Math.max(...high.map((h, k) => h - low[k])) || 1,
+    diagonal: Math.hypot(...high.map((h, k) => h - low[k])) || 1 };
 }
 
 /** MikkTSpace's, a corner each, as Blender and the engines make them for a normal map; null when none is needed. */
@@ -457,7 +529,11 @@ function pad(maps, size, margin, island) {
     for (const i of ring) beside(i, (j) => valid[j] || more.add(j));
     ring = [...more];
   }
-  for (let i = 0; i < valid.length; i++) if (!valid[i]) maps.normal.set([128, 128, 255], i * 3);
+  for (let i = 0; i < valid.length; i++) {
+    if (valid[i]) continue;
+    maps.normal.set([128, 128, 255], i * 3);
+    if (maps.occlusion) maps.occlusion.fill(255, i * 3, i * 3 + 3);
+  }
 }
 
 async function main() {
@@ -505,7 +581,9 @@ async function main() {
     maps.metallicRoughness = shared(Uint8Array, size * size * 3);
     if (heavy.mats.some((m) => m.glow.some((x) => x > 0))) maps.emissive = shared(Uint8Array, size * size * 3);
   }
-  const job = { ...heavy, light, size, reach: info.reach * heavy.extent, backs: !!P.backs, normalOnly, maps, tri, inside, far: (P.far ?? 0) * heavy.extent, bvh: MeshBVH.serialize(bvh, { cloneBuffers: false }) };
+  if (P.ao) maps.occlusion = shared(Uint8Array, size * size * 3);
+  const job = { ...heavy, light, size, reach: info.reach * heavy.extent, backs: !!P.backs, normalOnly, maps, tri, inside, far: (P.far ?? 0) * heavy.extent,
+    bvh: MeshBVH.serialize(bvh, { cloneBuffers: false }), ao: !!P.ao, aoFar: (P.ao || 0) * heavy.diagonal };
   const next = shared(Int32Array, 1);
   const threads = P.threads ?? Math.min(os.availableParallelism(), 16);
   const counts = await Promise.all(Array.from({ length: threads }, () => new Promise((done, failed) => {
@@ -527,7 +605,7 @@ async function main() {
     size, normalOnly, by: "bake.mjs", raysPerTexel: SUB * SUB, rays: sum("rays"), threads, reachPct: info.reach * 100, overlappedFaces: info.overlapped,
     missedTexels: [sum("missed"), sum("missedLeft")], behindTexels: [sum("behind"), sum("behindLeft")],
     steepPct: +((100 * sum("steep")) / (size * size)).toFixed(3), seconds: +((Date.now() - t0) / 1000).toFixed(1),
-    glow: !!maps.emissive, passes,
+    glow: !!maps.emissive, ao: P.ao || 0, aoRays: sum("aoRays"), passes,
   } }));
 }
 
