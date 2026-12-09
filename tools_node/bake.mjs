@@ -49,7 +49,7 @@ const gamma = (v) => byte(v <= 0.0031308 ? v * 12.92 : 1.055 * Math.min(1, v) **
 // ---------------------------------------------------------------- a thread: bands of rows until none are left
 
 function work({ job, next }) {
-  const { pos, index, nor, uvs, owner, colours, tang, light, size, reach, backs, normalOnly, maps, mats, far, tri, inside, ao, aoFar } = job;
+  const { pos, index, nor, uvs, owner, colours, tang, light, size, reach, backs, normalOnly, maps, mats, far, tri, inside, ao, aoFar, bone, joints, weights, parentOf } = job;
   const bvh = MeshBVH.deserialize(job.bvh, geometry(job), { setIndex: false });
   const ray = new THREE.Ray();
   const fine = size * SUB;
@@ -196,6 +196,42 @@ function work({ job, next }) {
   };
   const g = [0, 0, 0];
   const aoRay = new THREE.Ray();
+  // A moving model (bone): only parts that move together shade each other, the same bone or one next to it (its
+  // parent or child), as an artist's bake groups would (Substance's matching by name, Marmoset's bake groups); a ray
+  // goes on through other parts as if they were not there. A place moved by several bones takes each by its weight,
+  // as skinning moves it: hard groups left steps along the bones' borders (CesiumMan's neck, 2026-12-09). A part no
+  // bone moves shades only such parts.
+  const boneOf = (a, b, c) => (bone[b] === bone[c] ? bone[b] : bone[a]);
+  const together = (p, q) => p === q || (p >= 0 && q >= 0 && (parentOf[p] === q || parentOf[q] === p));
+  const AO_TRIES = 8; // other parts a ray passes at most before it is taken as open
+  const mineB = new Int32Array(12);
+  const mineW = new Float64Array(12);
+  let mineN = 0;
+  /** The place's bones and weights (the last hit's three vertices, by how near each is) into mine*. */
+  const mineAt = () => {
+    mineN = 0;
+    for (const [v, f] of [[H.i0, H.w0], [H.i1, H.w1], [H.i2, H.w2]]) {
+      for (let k = 0; k < 4; k++) {
+        const b = joints[v * 4 + k];
+        const w = weights[v * 4 + k] * f;
+        if (w <= 0) continue;
+        let m = 0;
+        while (m < mineN && mineB[m] !== b) m++;
+        if (m === mineN) {
+          mineB[m] = b;
+          mineW[m] = 0;
+          mineN++;
+        }
+        mineW[m] += w;
+      }
+    }
+  };
+  /** How much of the place moves with bone q. */
+  const share = (q) => {
+    let t = 0;
+    for (let m = 0; m < mineN; m++) if (together(mineB[m], q)) t += mineW[m];
+    return Math.min(1, t);
+  };
   /** Rays j0..j1 of the set from point p around normal g (both set), the set turned by r: what they found shut. */
   const shut = (px, py, pz, j0, j1, r) => {
     // a frame around g (Frisvad's)
@@ -217,8 +253,15 @@ function work({ job, next }) {
       const [cx, cy, cz] = [s * Math.cos(2 * Math.PI * v), s * Math.sin(2 * Math.PI * v), Math.sqrt(1 - u)];
       aoRay.direction.set(tx * cx + bx * cy + gx * cz, ty * cx + by * cy + gy * cz, tz * cx + bz * cy + gz * cz);
       count.aoRays++;
-      const hit = bvh.raycastFirst(aoRay, THREE.DoubleSide, 0, aoFar);
-      if (hit) sum += 1 - hit.distance / aoFar;
+      let [near, left] = [0, 1];
+      for (let t = 0; t < AO_TRIES && left > 0; t++) {
+        const hit = bvh.raycastFirst(aoRay, THREE.DoubleSide, near, aoFar);
+        if (!hit) break;
+        const f = bone ? share(boneOf(hit.face.a, hit.face.b, hit.face.c)) : 1;
+        sum += left * f * (1 - hit.distance / aoFar);
+        left *= 1 - f;
+        near = hit.distance + aoFar * 1e-4;
+      }
     }
     return sum;
   };
@@ -298,6 +341,7 @@ function work({ job, next }) {
         smoothAt(d);
         const [hx, hy, hz] = [0, 1, 2].map((k) => pos[H.i0 * 3 + k] * H.w0 + pos[H.i1 * 3 + k] * H.w1 + pos[H.i2 * 3 + k] * H.w2);
         const per = AO_RAYS / (SUB * SUB);
+        if (bone) mineAt();
         aoSum += per - shut(hx, hy, hz, s * per, (s + 1) * per, turnBy);
         aoN += per;
       }
@@ -333,14 +377,14 @@ function work({ job, next }) {
 // ---------------------------------------------------------------- the main thread
 
 /** The heavy model in Blender's axes (Z up), its parts in one, what its materials hold beside. */
-async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly }) {
+async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly, meshSkin }) {
   const { NodeIO } = await import("@gltf-transform/core");
   const { ALL_EXTENSIONS } = await import("@gltf-transform/extensions");
   const sharp = (await import("sharp")).default;
   const doc = await new NodeIO().registerExtensions(ALL_EXTENSIONS).read(highPath);
   const parts = [];
   for (const node of doc.getRoot().listNodes()) {
-    for (const prim of node.getMesh()?.listPrimitives() ?? []) if (prim.getMode() === 4) parts.push([prim, node.getWorldMatrix()]);
+    for (const prim of node.getMesh()?.listPrimitives() ?? []) if (prim.getMode() === 4) parts.push([prim, node.getWorldMatrix(), node]);
   }
   const corners = (p) => (p.getIndices() ?? p.getAttribute("POSITION")).getCount();
   const nv = parts.reduce((s, [p]) => s + p.getAttribute("POSITION").getCount(), 0);
@@ -387,6 +431,18 @@ async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly }) {
   const uvs = has("TEXCOORD_0") ? shared(Float32Array, nv * 2) : null;
   const colours = !normalOnly && has("COLOR_0") ? shared(Float32Array, nv * 3).fill(1) : null;
   const owner = shared(Uint16Array, nv);
+  // A moving model's parts (P.meshSkin, a mesh's skin by its index: the copy read here has lost its nodes' skins):
+  // each vertex's bone, the joint that moves it most, or a part's own node's nearest joint above it; -1 none.
+  const root = doc.getRoot();
+  const allNodes = root.listNodes();
+  const parentOf = new Int32Array(allNodes.length).fill(-1);
+  allNodes.forEach((n, i) => n.listChildren().forEach((c) => (parentOf[allNodes.indexOf(c)] = i)));
+  const skins = root.listSkins();
+  const isJoint = new Uint8Array(allNodes.length);
+  for (const sk of skins) for (const j of sk.listJoints()) isJoint[allNodes.indexOf(j)] = 1;
+  const bone = meshSkin ? shared(Int32Array, nv).fill(-1) : null;
+  const joints = meshSkin ? shared(Int32Array, nv * 4).fill(-1) : null; // the four that move it, and how much
+  const weights = meshSkin ? shared(Float32Array, nv * 4) : null;
   const M = new THREE.Matrix4();
   const N = new THREE.Matrix3();
   const q = new THREE.Vector3();
@@ -394,8 +450,14 @@ async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly }) {
   const low = [Infinity, Infinity, Infinity];
   const high = [-Infinity, -Infinity, -Infinity];
   let [v0, i0] = [0, 0];
-  for (const [prim, matrix] of parts) {
+  for (const [prim, matrix, node] of parts) {
     const [P, B, U, K] = ["POSITION", "NORMAL", "TEXCOORD_0", "COLOR_0"].map((name) => prim.getAttribute(name));
+    const skin = bone ? skins[meshSkin[root.listMeshes().indexOf(node.getMesh())] ?? -1] : null;
+    const [J, W] = skin ? [prim.getAttribute("JOINTS_0"), prim.getAttribute("WEIGHTS_0")] : [null, null];
+    const jointNodes = skin ? skin.listJoints().map((j) => allNodes.indexOf(j)) : [];
+    let above = -1; // a part no skin moves goes with the joint it hangs from
+    for (let k = allNodes.indexOf(node); bone && k >= 0; k = parentOf[k]) if (isJoint[k]) { above = k; break; }
+    const jw = [0, 0, 0, 0];
     const id = await material(prim.getMaterial());
     M.fromArray(matrix);
     N.getNormalMatrix(M);
@@ -425,6 +487,23 @@ async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly }) {
         for (let k = 0; k < 3; k++) colours[w * 3 + k] = el[k];
       }
       owner[w] = id;
+      if (!bone) continue;
+      bone[w] = joints[w * 4] = above;
+      weights[w * 4] = 1;
+      if (J && W) {
+        J.getElement(i, el);
+        W.getElement(i, jw);
+        const sum = jw[0] + jw[1] + jw[2] + jw[3];
+        if (sum > 0) {
+          let best = 0;
+          for (let k = 0; k < 4; k++) {
+            if (jw[k] > jw[best]) best = k;
+            joints[w * 4 + k] = jw[k] > 0 ? (jointNodes[el[k]] ?? above) : -1;
+            weights[w * 4 + k] = jw[k] / sum;
+          }
+          bone[w] = joints[w * 4 + best];
+        }
+      }
     }
     const I = prim.getIndices();
     const n = corners(prim);
@@ -434,7 +513,7 @@ async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly }) {
     i0 += n;
   }
 
-  return { pos, index, nor, uvs, colours, mats, owner: mats.length > 1 ? owner : null, extent: Math.max(...high.map((h, k) => h - low[k])) || 1,
+  return { pos, index, nor, uvs, colours, mats, owner: mats.length > 1 ? owner : null, bone, joints, weights, parentOf: bone ? parentOf : null, extent: Math.max(...high.map((h, k) => h - low[k])) || 1,
     diagonal: Math.hypot(...high.map((h, k) => h - low[k])) || 1 };
 }
 

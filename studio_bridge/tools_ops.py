@@ -1305,10 +1305,11 @@ def _game_mjs(in_path: Path, out_path: Path, job: dict[str, Any]) -> dict[str, A
 BAKE_LIMIT_S = 900  # Blender and bake.mjs together
 # Ambient occlusion baked into the kept textures (tools_node/bake.mjs): how far its rays look, as a share of the
 # original's box diagonal. Substance's default (a tenth), as engines read glTF's occlusion map (indirect light only).
-# A model that moves (skin or morphs) is baked in one pose: a limb's shadow on the body would stay where the limb has
-# gone, so its rays look no farther than small folds and gaps (3 %). A chosen number: the right way would let only
-# the parts that move together shade each other (by bones), not done yet (2026-12-09).
-AO_FAR, AO_FAR_MOVING = 0.1, 0.03
+# A model is baked in one pose: on a skinned one a limb's shadow on the body would stay where the limb has gone, so
+# only parts on the same bone or the next one shade each other there (bake.mjs, P.meshSkin), as an artist's bake
+# groups would. One moved by morph targets alone has no parts to tell: its rays look no farther than small folds and
+# gaps (3 %), a chosen number (none of the 45 generated test models has morphs).
+AO_FAR, AO_FAR_MORPHS = 0.1, 0.03
 
 
 def _blender() -> str | None:
@@ -1436,8 +1437,13 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
                     **({"height": True} if height else {}), **({"far": far} if far and not quick else {}), **({"unwrapOnly": True} if own else {})}
         if not quick:  # the search's looks are judged without it (game_look draws no occlusion), so they skip it
             gltf = _glb_json(in_path)
-            moving = gltf.get("skins") or any(p.get("targets") for m in gltf.get("meshes", []) for p in m.get("primitives", []))
-            settings["ao"] = AO_FAR_MOVING if moving else AO_FAR
+            morphs = any(p.get("targets") for m in gltf.get("meshes", []) for p in m.get("primitives", []))
+            settings["ao"] = AO_FAR_MORPHS if morphs and not gltf.get("skins") else AO_FAR
+            if gltf.get("skins"):  # a mesh's skin, by the mesh's index: the bake's copy has lost its nodes' skins
+                settings["meshSkin"] = {}
+                for node in gltf.get("nodes", []):
+                    if "skin" in node and "mesh" in node:
+                        settings["meshSkin"].setdefault(str(node["mesh"]), node["skin"])
         files = [str(heavy_both), str(both), str(work)]
         commands = [[_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--", *files, json.dumps(settings)]]
         if own:
