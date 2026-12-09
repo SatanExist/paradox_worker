@@ -12,6 +12,8 @@ Speed (2026-11-12): corners are judged ahead in batches of BATCH, all their ques
 query (the search tree uses every core on a big query, one core on a small one), then taken in the same order as
 one by one; a corner whose triangles an earlier corner of its batch moved is judged again on its own. Same bytes
 as judging them singly; the statue at 100k 62 -> 31 s, the mech at 20k 12 -> 6 s.
+
+Cover (2026-12-03): a move may not leave a part of the original bare (game_cover); the next best place is tried then.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ from typing import Any
 from studio_bridge.game_turn import COMPONENT, _faces, _read, _samples, _worlds
 
 PASSES = 4
+COVER_SLACK = 1.5  # the original's points may get this much further from the cut, as the cut's from it (_decide)
 STEP_CUT = 30.0  # the cut bends across an edge more than this (degrees)...
 STEP_SLACK = 20.0  # ...and more than the original under it by this much
 BAD_DOT = -0.3  # a triangle facing this far away from the original next to it counts as folded over
@@ -37,7 +40,7 @@ class _Original:
 
         from studio_bridge.game_look import _load
 
-        m = _load(path, 4)
+        m = _load(path, shape_only=True)
         self.V = np.ascontiguousarray(m["V"] + np.asarray(shift, float))
         self.F = np.ascontiguousarray(m["F"], np.int64)
         self.n, _ = _faces(self.V, self.F)
@@ -187,7 +190,7 @@ def _steps(X, G, E, o) -> list[tuple[int, int]]:
 
 
 def _corner(X, G, v, ring, pairs, o):
-    """The best new place for corner v, or None: all five candidate places and the current one are judged in one
+    """The new places for corner v, best first, or None: all five candidate places and the current one are judged in one
     query of the original (one by one, the queries took most of the time)."""
     import numpy as np
 
@@ -252,16 +255,16 @@ def _decide(ctx, d, i, o):
     dist = ds[:, rk].mean(-1).mean(-1)
     if step[0] <= 0:
         return None
-    best = None
+    good = []
     for k in range(1, K):
         if (ar[k] < 1e-6 * ar[0].max()).any() or folded[k] > folded[0]:
             continue
         if dist[k] > max(dist[0] * 1.5, 1e-4 * o.size):
             continue
         score = (float(step[k]), float(err[k]))
-        if step[k] < step[0] * 0.5 and err[k] <= err[0] * 1.05 and (best is None or score < best[0]):
-            best = (score, places[k])
-    return None if best is None else best[1]
+        if step[k] < step[0] * 0.5 and err[k] <= err[0] * 1.05:
+            good.append((score, k, places[k]))
+    return [p for _, _, p in sorted(good, key=lambda g: g[:2])] or None
 
 
 def _ahead(X, G, items, o) -> dict[int, tuple[Any, set[int]]]:
@@ -298,6 +301,8 @@ def smooth_steps(original: Path, cut: Path, shift, mesh: _Original | None = None
         return {"steps": 0, "left": 0, "moved": 0}
     import numpy as np
 
+    from studio_bridge.game_cover import Cover
+
     o = mesh or _Original(original, shift)
     c = _Cut(cut)
     X, G = c.X, c.G
@@ -309,6 +314,7 @@ def smooth_steps(original: Path, cut: Path, shift, mesh: _Original | None = None
         for v in row:
             by_corner.setdefault(v, []).append(t)
     moved = 0
+    cover = Cover(o, X, G)
     # A corner judged and left where it was gets the same answer again while nothing near it moves: skipped.
     settled: set[int] = set()
 
@@ -345,9 +351,16 @@ def smooth_steps(original: Path, cut: Path, shift, mesh: _Original | None = None
                     settled.add(v)
                     continue
                 if v in ahead and not (ahead[v][1] & moved_here):
-                    place = ahead[v][0]
+                    places = ahead[v][0]
                 else:
-                    place = _corner(X, G, v, ring, pairs, o)
+                    places = _corner(X, G, v, ring, pairs, o)
+                place = None
+                for p in places or []:  # the best place that leaves nothing of the original bare
+                    held = cover.ring(X, G, ring, v, p, COVER_SLACK)
+                    if held is not None:
+                        cover.give(ring, *held)
+                        place = p
+                        break
                 if place is None:
                     settled.add(v)
                 else:

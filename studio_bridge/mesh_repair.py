@@ -18,10 +18,12 @@ def _boundary_edges(mesh) -> int:
     )
 
 
-def load_glb_mesh(path: Path):
+def load_glb_mesh(path: Path, shape_only: bool = False):
+    """The model as one mesh. shape_only: no materials read, so no textures decoded and none packed together when
+    the parts are joined (ABeautifulGame, 59k parts: 6.1 GB at the peak with them, for 1.5M triangles)."""
     import trimesh
 
-    scene = trimesh.load(path, force="mesh", process=False)
+    scene = trimesh.load(path, force="mesh", process=False, skip_materials=shape_only)
     if isinstance(scene, trimesh.Scene):
         geoms = [g for g in scene.geometry.values() if isinstance(g, trimesh.Trimesh)]
         if not geoms:

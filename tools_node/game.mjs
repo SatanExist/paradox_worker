@@ -13,7 +13,7 @@ import { center, compactPrimitive, dedup, dequantize, getBounds, prune, reorder,
 import draco3d from "draco3dgltf";
 import { MeshoptDecoder, MeshoptEncoder, MeshoptSimplifier } from "meshoptimizer";
 import sharp from "sharp";
-import { stats, TRIANGLES } from "./stats.mjs";
+import { copies, stats, TRIANGLES } from "./stats.mjs";
 
 const [input, output, rawParams] = process.argv.slice(2);
 if (!input || !output) {
@@ -165,6 +165,15 @@ function skinPull(prim, mesh, positions) {
  */
 function triangleMeshes(doc) {
   const out = [];
+  // How many times each mesh is drawn: a mesh placed at several nodes (chess pieces, wheels) is drawn at each, and
+  // at each copy GPU instancing places.
+  const draws = new Map();
+  for (const scene of doc.getRoot().listScenes()) {
+    scene.traverse((node) => {
+      const mesh = node.getMesh();
+      if (mesh) draws.set(mesh, (draws.get(mesh) ?? 0) + copies(node));
+    });
+  }
   for (const mesh of doc.getRoot().listMeshes()) {
     const matrix = placement(mesh);
     for (const prim of mesh.listPrimitives()) {
@@ -213,6 +222,7 @@ function triangleMeshes(doc) {
         budgetWeights,
         channels,
         matrix,
+        draws: draws.get(mesh) ?? 0,
         indices: Uint32Array.from(indices.getArray()),
         scale: MeshoptSimplifier.getScale(positions, 3),
       });
@@ -544,6 +554,10 @@ function cutWithin(prims, error, modelScale) {
 }
 
 const triangleCount = (prims) => prims.reduce((n, p) => n + p.indices.length / 3, 0);
+// Triangles drawn, as an engine draws them and stats() reports them: a mesh at two nodes counts twice. The budget is
+// in these. Counted once a mesh, a model of repeated parts came out over it by as many times as they repeat:
+// ABeautifulGame 22,408 at 10,000, a model with its twin inside 9,856 at 5,000 (2026-12-04).
+const drawnCount = (prims) => prims.reduce((n, p) => n + p.draws * p.indices.length / 3, 0);
 
 
 await MeshoptDecoder.ready;
@@ -610,15 +624,26 @@ if (maxError !== null) {
 if (keep) steps.push(`kept ${keepPoints(prims)} vertices where a first cut lost detail`);
 let seamsLoosened = false;
 protectSkinCuts(prims);
-if (triangleCount(prims) > targetTris) {
+if (drawnCount(prims) > targetTris) {
   // The budget is what was asked for, so the error limit is off. UV seams stay locked, which
   // keeps textures in place; AI models are so full of seams that this can stop well short.
   // Joined across seams (forBake), only Permissive gets far: without it meshopt stalled at 8x the budget.
-  cut(prims, targetTris / triangleCount(prims), [...(params.forBake ? ["Permissive"] : []), ...EVEN, ...PRUNE]);
+  // The cut counts each mesh's triangles once: where parts repeat unequally (16 pawns, 2 kings, 1 board) one cut by
+  // the share lands over the budget (ABeautifulGame 12,734 at 10,000), so it is cut again by what is left, while that
+  // still takes triangles off. Without repeated parts one cut lands on the budget, and a model stays as it was.
+  const rounds = prims.some((p) => p.draws > 1) ? 4 : 1;
+  const toBudget = (flags) => {
+    for (let round = 0; round < rounds && drawnCount(prims) > targetTris * (round ? 1.05 : 1); round++) {
+      const was = drawnCount(prims);
+      cut(prims, targetTris / was, flags);
+      if (drawnCount(prims) > was * 0.99) break;
+    }
+  };
+  toBudget([...(params.forBake ? ["Permissive"] : []), ...EVEN, ...PRUNE]);
   steps.push(`triangles cut to ${targetTris}`);
-  if (triangleCount(prims) > targetTris * 1.05) {
+  if (drawnCount(prims) > targetTris * 1.05) {
     // Only then let it collapse across seams: the budget is met, textures near seams may shift.
-    cut(prims, targetTris / triangleCount(prims), ["Permissive", ...EVEN, ...PRUNE]);
+    toBudget(["Permissive", ...EVEN, ...PRUNE]);
     steps.push("UV seams loosened to reach the budget");
     seamsLoosened = true;
   }
@@ -669,11 +694,66 @@ if (converted) {
   steps.push(`${converted} WebP/AVIF textures saved as JPEG/PNG: game engines' importers may not read WebP`);
 }
 
+/**
+ * Where "on the floor" is measured from when GPU instancing places copies: the middle of all copies on X/Z, the lowest
+ * point of any at Y. gltf-transform's bounds read the mesh at its node only, which glTF does not draw when the node
+ * places copies (EXT_mesh_gpu_instancing): SimpleInstancing's 125 cubes spread over 0..10 were centred on one cube,
+ * the whole grid moved 5 off the middle (2026-12-04). Null without instancing: the library's own bounds then.
+ */
+function drawnPivot(scene) {
+  let instanced = false;
+  scene.traverse((node) => { if (node.getMesh() && copies(node) > 1) instanced = true; });
+  if (!instanced) return null;
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  const take = (m, positions) => {
+    for (let i = 0; i < positions.length; i += 3) {
+      const [x, y, z] = [positions[i], positions[i + 1], positions[i + 2]];
+      for (let k = 0; k < 3; k++) {
+        const v = m[k] * x + m[4 + k] * y + m[8 + k] * z + m[12 + k];
+        lo[k] = Math.min(lo[k], v);
+        hi[k] = Math.max(hi[k], v);
+      }
+    }
+  };
+  const times = (a, b) => { // column-major 4x4
+    const out = new Array(16).fill(0);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) out[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
+    return out;
+  };
+  const compose = (t, q, sc) => { // translation, rotation (x, y, z, w), scale -> column-major
+    const [x, y, z, w] = q;
+    const r = [1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w),
+      2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+      2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)];
+    return [r[0] * sc[0], r[1] * sc[0], r[2] * sc[0], 0, r[3] * sc[1], r[4] * sc[1], r[5] * sc[1], 0,
+      r[6] * sc[2], r[7] * sc[2], r[8] * sc[2], 0, t[0], t[1], t[2], 1];
+  };
+  scene.traverse((node) => {
+    const mesh = node.getMesh();
+    if (!mesh) return;
+    const world = node.getWorldMatrix();
+    const positions = mesh.listPrimitives().map((p) => p.getAttribute("POSITION")?.getArray()).filter(Boolean);
+    const instanced = node.getExtension("EXT_mesh_gpu_instancing");
+    const n = copies(node);
+    const read = (name, fallback) => {
+      const a = instanced?.getAttribute(name);
+      return (i) => (a ? a.getElement(i, []) : fallback);
+    };
+    const [T, R, S] = [read("TRANSLATION", [0, 0, 0]), read("ROTATION", [0, 0, 0, 1]), read("SCALE", [1, 1, 1])];
+    for (let i = 0; i < n; i++) {
+      const m = instanced ? times(world, compose(T(i), R(i), S(i))) : world;
+      for (const p of positions) take(m, p);
+    }
+  });
+  return [(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2];
+}
+
 // On the floor: centred on X/Z, lowest point at Y=0 (glTF is Y up, metres).
 await doc.transform(prune());
 const scene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0];
 const lowBefore = getBounds(scene).min;
-await doc.transform(center({ pivot: "below" }));
+await doc.transform(center({ pivot: drawnPivot(scene) ?? "below" }));
 const lowAfter = getBounds(scene).min;
 steps.push("placed on floor");
 // TRELLIS, TripoSR, Step1X and Hi3DGen name their root node "world", trimesh's own name for the base

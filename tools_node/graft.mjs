@@ -1,4 +1,4 @@
-// node graft.mjs <low.glb> <bake dir> <out.glb>
+// node graft.mjs <low.glb> <bake dir> <out.glb> [quick]
 // Puts what tools_blender/bake.py baked into the light model itself: its triangle corners get the new UVs
 // and the smooth normals the normal map was baked against, its vertices are split where the new UV
 // seams run, and one material carries the baked maps. Everything else in the file stays as game.mjs left
@@ -13,7 +13,7 @@ import { generateTangents } from "mikktspace";
 import { MeshoptEncoder } from "meshoptimizer";
 import sharp from "sharp";
 
-const [lowPath, bakeDir, outPath] = process.argv.slice(2);
+const [lowPath, bakeDir, outPath, quick] = process.argv.slice(2);
 const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
 const doc = await io.read(lowPath);
 doc.setLogger(new Logger(Logger.Verbosity.ERROR));
@@ -42,37 +42,45 @@ for (const mesh of doc.getRoot().listMeshes()) {
 }
 const GRID = 1e-5 * (span || 1);
 
-function bakedTriangles(axes) {
-  const at = new Float64Array(total * 3);
+function bakedTriangles(axes, from = 0, to = total) {
+  const at = new Float64Array((to - from) * 3); // corner c at (c - from)
   const cells = new Map();
-  for (let c = 0; c < total; c++) {
+  for (let c = from; c < to; c++) {
     const b = data.subarray(c * STRIDE, c * STRIDE + 3);
     const p = axes(b[0], b[1], b[2]);
-    at.set(p, c * 3);
+    at.set(p, (c - from) * 3);
     if (c % 3) continue; // a triangle is filed under its first corner
     const key = p.map((v) => Math.round(v / GRID)).join(",");
     if (!cells.has(key)) cells.set(key, []);
     cells.get(key).push(c / 3);
   }
-  return { at, cells };
+  return { at, cells, from };
 }
 
-// A needle's two near corners both fall within reach of one baked corner, so each point is given its own.
-const ORDERS = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+// A needle's two near corners both fall within reach of one baked corner, so each point is given its own. The
+// first three orders keep the way the triangle faces, the last three turn it over.
+const ORDERS = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1], [1, 0, 2], [2, 1, 0]];
 
-/** The baked triangle over these three points, and which of its corners each point is; null if none. */
+/** The baked triangle over these three points, and which of its corners each point is; null if none. A thin part cut
+ * flat is two triangles on the same three points, facing apart: the one facing the same way is taken, or it would get
+ * the other side's normals and texture (pairs.mjs keeps both through Blender). */
 function findTriangle(found, points) {
-  const close = (corner, p) => Math.abs(found.at[corner * 3] - p[0]) + Math.abs(found.at[corner * 3 + 1] - p[1]) + Math.abs(found.at[corner * 3 + 2] - p[2]) <= 3 * GRID;
+  const close = (corner, p) => {
+    const at = (corner - found.from) * 3;
+    return Math.abs(found.at[at] - p[0]) + Math.abs(found.at[at + 1] - p[1]) + Math.abs(found.at[at + 2] - p[2]) <= 3 * GRID;
+  };
+  let turned = null;
   for (const p0 of points) {
     const [i, j, k] = p0.map((v) => Math.round(v / GRID));
     for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let d = -1; d <= 1; d++) {
       for (const t of found.cells.get(`${i + a},${j + b},${k + d}`) ?? []) {
-        const which = ORDERS.find((order) => order.every((q, n) => close(3 * t + q, points[n])));
-        if (which) return { t, which };
+        const way = ORDERS.findIndex((order) => order.every((q, n) => close(3 * t + q, points[n])));
+        if (way >= 0 && way < 3) return { t, which: ORDERS[way] };
+        if (way >= 3) turned ??= { t, which: ORDERS[way] };
       }
     }
   }
-  return null;
+  return turned;
 }
 
 const place = (() => {
@@ -99,6 +107,24 @@ const place = (() => {
   return best;
 })();
 
+// Each mesh's triangles are looked for among its own baked corners only. Meshes of the same shape (the three spheres
+// of NegativeScaleTest, wheels, bolts) have corners at the same places, and looked for among all, a triangle took
+// another mesh's UVs: dark patches on the white sphere, light ones on the dark (2026-12-04). tools_ops._bake names the
+// light meshes by their place in the file before Blender reads them; a bake without those names is looked up whole.
+const own = (() => {
+  const LABEL = /^polylab_light_mesh_(\d+)(\.\d+)?$/;
+  if (!meshes.every((m) => LABEL.test(m.name))) return null;
+  const blocks = new Map();
+  let from = 0;
+  for (const m of meshes) {
+    const index = Number(LABEL.exec(m.name)[1]);
+    if (blocks.has(index)) throw new Error(`mesh ${index} came back from the bake twice`);
+    blocks.set(index, bakedTriangles(place.axes, from, from + m.corners));
+    from += m.corners;
+  }
+  return blocks;
+})();
+
 /** A new accessor like `accessor`, holding its elements in the order `pick` gives (old vertex per new one). */
 function picked(accessor, pick) {
   const size = accessor.getElementSize();
@@ -114,10 +140,13 @@ function picked(accessor, pick) {
 // which share a pixel in different channels. The normal map stays PNG, as JPEG's blocks would show up as
 // shading, but packed harder: Blender writes it loosely, and the same pixels took a fifth less room (computer
 // 4.4 -> 3.4 MB). No `effort` there: in sharp it turns on a palette, which moved half the pixels by up to 19.
-async function texture(name, jpeg = false) {
-  const png = sharp(readFileSync(join(bakeDir, `${name}.png`))).removeAlpha();
+// `quick` (a look of the budget search, thrown away after): packed lightly, the same pixels as PNG keeps them all;
+// packing hard took 2.7 of the dog's 4 s here (2026-12-08). The JPEGs stay as they are: their pixels are what is judged.
+async function texture(name, jpeg = false, grey = false) {
+  let png = sharp(readFileSync(join(bakeDir, `${name}.png`))).removeAlpha();
+  if (grey) png = png.toColourspace("b-w");
   const image = await (jpeg ? png.jpeg({ quality: 90, chromaSubsampling: "4:4:4", mozjpeg: true })
-    : png.png({ compressionLevel: 9, adaptiveFiltering: true })).toBuffer();
+    : png.png(quick ? { compressionLevel: 1, adaptiveFiltering: false } : { compressionLevel: 9, adaptiveFiltering: true })).toBuffer();
   return doc.createTexture(name).setImage(new Uint8Array(image)).setMimeType(jpeg ? "image/jpeg" : "image/png");
 }
 // How strongly the surface reflects (KHR_materials_specular) is in none of the baked maps, and the new material
@@ -153,11 +182,17 @@ const material = normalOnly
 // A model that gave off light of its own (Rodin's: all its colour is there) keeps its glow, baked too.
 if (material && existsSync(join(bakeDir, "emissive.png"))) material.setEmissiveTexture(await texture("emissive", true)).setEmissiveFactor([1, 1, 1]);
 if (material && specular) material.setExtension("KHR_materials_specular", specular);
+// Ambient occlusion (bake.mjs, P.ao): a texture of its own, one grey channel (glTF reads its red), not in the
+// metal/roughness one's free red: that one is a JPEG, and a channel more there moves the other two's numbers.
+const occlusion = existsSync(join(bakeDir, "occlusion.png")) ? await texture("occlusion", true, true) : null;
+if (material && occlusion) material.setOcclusionTexture(occlusion);
 
 let corners = 0;
 let vertices = 0;
 let dropped = 0;
-for (const mesh of doc.getRoot().listMeshes()) {
+for (const [meshIndex, mesh] of doc.getRoot().listMeshes().entries()) {
+  // a mesh no node draws was not baked: looked up whole, as before, and dropped by prune below
+  const found = own?.get(meshIndex) ?? place.found;
   for (const prim of mesh.listPrimitives()) {
     if (prim.getMode() !== TRIANGLES || !prim.getIndices()) continue;
     const idx = prim.getIndices().getArray();
@@ -169,7 +204,7 @@ for (const mesh of doc.getRoot().listMeshes()) {
     const indices = [];
     for (let c = 0; c + 2 < idx.length; c += 3) {
       const points = [0, 1, 2].map((k) => pos.getElement(idx[c + k], []));
-      const hit = findTriangle(place.found, points);
+      const hit = findTriangle(found, points);
       if (!hit) {
         const [p, q, r] = points;
         const cross = [(q[1] - p[1]) * (r[2] - p[2]) - (q[2] - p[2]) * (r[1] - p[1]), (q[2] - p[2]) * (r[0] - p[0]) - (q[0] - p[0]) * (r[2] - p[2]), (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])];
@@ -210,7 +245,7 @@ for (const mesh of doc.getRoot().listMeshes()) {
     prim.setAttribute("NORMAL", doc.createAccessor().setType("VEC3").setArray(Float32Array.from(normals)).setBuffer(buffer));
     prim.setAttribute("TEXCOORD_0", doc.createAccessor().setType("VEC2").setArray(Float32Array.from(uvs)).setBuffer(buffer));
     prim.setIndices(doc.createAccessor().setType("SCALAR").setArray(Uint32Array.from(indices)).setBuffer(buffer));
-    if (normalOnly) prim.setMaterial((prim.getMaterial() ?? doc.createMaterial("baked")).setNormalTexture(normalMap));
+    if (normalOnly) prim.setMaterial((prim.getMaterial() ?? doc.createMaterial("baked")).setNormalTexture(normalMap).setOcclusionTexture(occlusion));
     else prim.setMaterial(material);
   }
 }

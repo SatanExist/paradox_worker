@@ -35,6 +35,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -57,7 +58,7 @@ FULL_DETAIL_KEPT_UP_TO_FACES = 2_000_000
 TOOLS_MEMORY_GB = float(os.getenv("TOOLS_MEMORY_GB") or 7.0)
 # A run stopped for memory is tried once more with detail merged this coarsely: still under an FDM layer.
 FINE_DETAIL_RETRY_MM = 0.05
-GUARDED = {"print_prep"}
+GUARDED = {"print_prep", "game_prep"}
 SOLID_STEPS = {
     "repair": "made one closed solid (holes patched)",
     "restored": "made one closed solid (holes patched, lost pieces given back)",
@@ -214,11 +215,11 @@ def _merge_fine_detail(mesh, mm_per_unit: float, limit_mm: float = FINE_DETAIL_M
     }
 
 
-def _load(path: Path):
+def _load(path: Path, shape_only: bool = False):
     """Load for mesh work, refusing a model that came out empty or flat rather than 'fixing' it."""
     plain = _unpacked(path)
     try:
-        mesh = load_glb_mesh(plain)
+        mesh = load_glb_mesh(plain, shape_only)
     finally:
         if plain != path:
             try:
@@ -707,6 +708,19 @@ class _Reference:
         from scipy.spatial import cKDTree
 
         self.ov, self.of, self.on, self.moved = original
+        # The shape is measured at points, the shading by each face's own corner normals: weld corners at the same
+        # spot into one point (exact, nothing rounded), keep the normals by face corner, and give each of the
+        # file's vertices its point's result back (`unweld`). A flat-shaded file has three corners per point (its
+        # normals differ face to face): sphere_5M, 5.2M triangles, 15.7M vertices for 2.6M points, kept them all
+        # here and in meshlab, 11.7 GB (2026-12-04). A smooth mesh welds only its UV seams.
+        self.face_normals = self.on[self.of]
+        del self.on
+        positions = np.ascontiguousarray(self.ov)
+        _, first, self.unweld = np.unique(positions.view(np.dtype((np.void, positions.itemsize * 3))).ravel(),
+                                          return_index=True, return_inverse=True)
+        keep = np.sort(first)  # in the file's order, so a model with nothing to weld is measured as before
+        self.unweld = np.searchsorted(keep, first)[self.unweld.ravel()]
+        self.ov, self.of = self.ov[keep], self.unweld[self.of]
         self.size = float((self.ov.max(0) - self.ov.min(0)).max()) or 1.0
         self.mesh = pymeshlab.Mesh(self.ov, self.of)
         self.tri = self.ov[self.of]
@@ -814,6 +828,7 @@ class _Reference:
             # How much of the new surface stands off that far (% of its points): a round can mend these and
             # still leave the worst spot where it was (the snowman's, a part gone), and then only this shows it.
             shape["offPct"] = round(100 * float(far.mean()), 3)
+            lost = lost[self.unweld]  # back to the file's vertices
 
         # Points spread over the new surface by area, with the normal the light sees there.
         count = 50_000
@@ -841,7 +856,7 @@ class _Reference:
         face = near[np.arange(count), best]
         at = closest.reshape(count, k, 3)[np.arange(count), best]
         o_bary = trimesh.triangles.points_to_barycentric(self.tri[face], at)[:, :, None]
-        old = (self.on[self.of[face]] * o_bary).sum(1)
+        old = (self.face_normals[face] * o_bary).sum(1)
 
         cos = np.einsum("nd,nd->n", seen, old) / (np.linalg.norm(seen, axis=1) * np.linalg.norm(old, axis=1)).clip(1e-12)
         angle = np.degrees(np.arccos(cos.clip(-1, 1)))
@@ -888,6 +903,10 @@ HIDDEN_RAYS_PER_CALL = 1_500_000  # rays a process casts at once (a few hundred 
 # 8 of them, 112 -> 24 s, the same faces seen; the dog 43 -> 13 s.
 HIDDEN_PROCESSES = 8
 HIDDEN_PROCESSES_FROM_TRIS = 200_000
+# Each process holds its own copy of the model and builds its own search tree on it: 2.2 GB a process for a sphere of
+# 5M triangles (2026-12-04), when four of them beside the job's own 3.9 GB took 12.6 GB. As many start as fit
+# beside the job under TOOLS_MEMORY_GB; one that doesn't fit at all casts here, as a small model does.
+HIDDEN_PROCESS_BYTES_PER_TRI = 470
 _HIDDEN: dict[tuple, dict[str, Any]] = {}  # per job: the original's file → what of it is hidden, how tangled
 
 # Spikes up close: triangles of a cut piercing other triangles of it (tangledPct, % of its triangles, over
@@ -957,6 +976,13 @@ def _rays_start(V, F) -> None:
         _RAYS.update(V=V, F=F, centre=V[F].mean(1), span=float(np.linalg.norm(V.max(0) - V.min(0))))
 
 
+def _rays_open(folder: str) -> None:
+    """A ray-casting process's start: the model from the files _seen_faces left in `folder`, mapped, not sent."""
+    import numpy as np
+
+    _rays_start(np.load(os.path.join(folder, "V.npy"), mmap_mode="r"), np.load(os.path.join(folder, "F.npy"), mmap_mode="r"))
+
+
 def _rays_seen(asked):
     """Of the faces asked, each with a direction, (face numbers, direction) pairs, the ones met first at
     their centre from that direction: one cast, one search tree. Sent numbers, not rays, so a process
@@ -986,23 +1012,44 @@ def _seen_faces(V, F, directions: int):
 
     import numpy as np
 
-    # The cores this process may use (a container can see the whole machine's), fewer for a huge model:
-    # each process holds its own copy of it.
+    # The cores this process may use (a container can see the whole machine's), and the copies that fit in memory.
     cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-    most = HIDDEN_PROCESSES if len(F) <= HIDDEN_HUGE_TRIS else HIDDEN_PROCESSES // 2
-    workers = min(most, cores) if len(F) >= HIDDEN_PROCESSES_FROM_TRIS else 1
-    pool = None
+    room = TOOLS_MEMORY_GB * 2**30 - _rss(os.getpid())
+    fit = int(room // (HIDDEN_PROCESS_BYTES_PER_TRI * max(len(F), 1)))
+    workers = min(HIDDEN_PROCESSES, cores, fit) if len(F) >= HIDDEN_PROCESSES_FROM_TRIS else 1
+    workers = max(workers, 1)
+    pool = folder = None
     if workers > 1:
-        try:  # spawn: the same everywhere, and no forking of a process that has threads
-            pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"), initializer=_rays_start, initargs=(V, F))
+        # The model goes to the processes as files they map, as joblib does with big arrays: sent as an argument it went
+        # down the pipe to each in one write of tens of MB, which Windows refuses when memory is short (CPython bpo-3551:
+        # ERROR_NO_SYSTEM_RESOURCES, seen as OSError 22); the process then read a truncated pickle and died, the pool
+        # broke, the processes still starting lost their pipe (WinError 6), and the search went on in this one, 3x slower.
+        folder = tempfile.mkdtemp(prefix="seen-")
+        try:
+            np.save(os.path.join(folder, "V.npy"), np.ascontiguousarray(V))
+            np.save(os.path.join(folder, "F.npy"), np.ascontiguousarray(F))
+            # spawn: the same everywhere, and no forking of a process that has threads
+            pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"), initializer=_rays_open, initargs=(folder,))
         except (OSError, ValueError):
             pool = None
+    # The processes start during the casting and take this process's environment. They cast rays and do no linear
+    # algebra, so OpenBLAS gets one thread there, as joblib's loky gives its workers: with its default of a buffer for
+    # each core, numpy's import alone commits 619 MB a process on a 24-thread machine (8 processes, 5 GB of commit for
+    # nothing; Windows refuses memory once commit is used up, with several jobs at once).
+    blas = os.environ.get("OPENBLAS_NUM_THREADS")
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
     try:
         return _seen_faces_with(V, F, directions, pool, workers)
     finally:
+        if blas is None:
+            os.environ.pop("OPENBLAS_NUM_THREADS", None)
+        else:
+            os.environ["OPENBLAS_NUM_THREADS"] = blas
         _rays_start((), ())  # let the mesh go
         if pool is not None:
             pool.shutdown()
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def _seen_faces_with(V, F, directions: int, pool, workers: int):
@@ -1028,8 +1075,8 @@ def _seen_faces_with(V, F, directions: int, pool, workers: int):
                 for found in pool.map(_rays_seen, [s for s in shares if s]):
                     seen[found] = True
             except (BrokenExecutor, OSError):
-                # A process died (twice, with three heavy jobs at once: a truncated pickle, OSError 22; cause not found).
-                # Here in this process it is slower, and "seen from any direction" comes out the same.
+                # A process died (it can still run out of memory). Here in this process it is slower, and "seen from
+                # any direction" comes out the same.
                 pool = None
         if pool is None:
             seen[_rays_seen(batch)] = True
@@ -1282,22 +1329,36 @@ def _game_mjs(in_path: Path, out_path: Path, job: dict[str, Any]) -> dict[str, A
     return result
 
 
+BAKE_LIMIT_S = 900  # Blender and bake.mjs together
+# Ambient occlusion baked into the kept textures (tools_node/bake.mjs): how far its rays look, as a share of the
+# original's box diagonal. Substance's default (a tenth), as engines read glTF's occlusion map (indirect light only).
+# A model is baked in one pose: on a skinned one a limb's shadow on the body would stay where the limb has gone, so
+# only parts on the same bone or the next one shade each other there (bake.mjs, P.meshSkin), as an artist's bake
+# groups would. One moved by morph targets alone has no parts to tell: its rays look no farther than small folds and
+# gaps (3 %), a chosen number (none of the 45 generated test models has morphs).
+AO_FAR, AO_FAR_MORPHS = 0.1, 0.03
+
+
 def _blender() -> str | None:
     """Blender for baking: BLENDER_BIN, else one on the PATH; None where there is none (the tools image)."""
     return os.getenv("BLENDER_BIN") or shutil.which("blender")
 
 
-def _without_skin(path: Path) -> Path:
-    """A copy of the model for Blender to read without its skin; the file itself when it has none. Blender's
+def _without_skin(path: Path, labelled: bool = False) -> Path:
+    """A copy of the model for Blender to read without its skin; the file itself when it has none (and not `labelled`). Blender's
     importer moves a skinned mesh into its bind pose, and wherever that isn't the file's own axes graft.mjs can't
     find the triangles it baked (CesiumMan exported from Blender: 0 of 300, so no budget could be baked). Without
     the skin every vertex stays where the file has it: the model at rest. CesiumMan 2000, fox 300 and BrainStem
     15000 bake level with their bind pose (0 and 0, 10.47 and 10.51, 6.25 and 6.27% off, 2026-11-05)."""
     gltf = _glb_json(path)
-    if not any("skin" in node for node in gltf.get("nodes", [])):
+    if not labelled and not any("skin" in node for node in gltf.get("nodes", [])):
         return path
-    for node in gltf["nodes"]:
+    for node in gltf.get("nodes", []):
         node.pop("skin", None)
+    # `labelled`: each mesh named by its place in the file, so graft.mjs finds a triangle among its own mesh's baked
+    # corners (meshes of one shape took each other's UVs, NegativeScaleTest 2026-12-04). Blender keeps a mesh's name.
+    for i, mesh in enumerate(gltf.get("meshes", []) if labelled else []):
+        mesh["name"] = f"polylab_light_mesh_{i}"
     body = json.dumps(gltf, separators=(",", ":")).encode()
     body += b" " * (-len(body) % 4)
     with open(path, "rb") as fh:
@@ -1310,12 +1371,54 @@ def _without_skin(path: Path) -> Path:
     return Path(name)
 
 
+def _both_sides(path: Path, sheets: bool = False) -> Path:
+    """A copy of the model for Blender where a triangle lying on another one's three vertices has vertices of its own, or
+    Blender drops one of the two (tools_node/pairs.mjs); the file itself when it has none. `sheets`: every sheet has
+    vertices of its own where sheets met in shared ones, or their smooth normals point into the wall."""
+    fd, name = tempfile.mkstemp(suffix=".glb")
+    os.close(fd)
+    out = Path(name)
+    done = subprocess.run([shutil.which("node") or "node", str(TOOLS_NODE / "pairs.mjs"), str(path), str(out), *(["sheets"] if sheets else [])],
+                          capture_output=True, text=True, timeout=600)
+    if done.returncode == 0 and out.stat().st_size:
+        return out
+    out.unlink(missing_ok=True)
+    if done.returncode != 0:
+        raise RuntimeError(f"could not ready the model for the bake: {done.stderr.strip()[-300:]}")
+    return path
+
+
 class _BakeTooLong(RuntimeError):
     """A bake ran out of its time: a bigger budget won't do better, and neither will the same one again."""
 
 
+# Material extensions that change nothing in the maps baked (base colour, roughness, metalness, glow, normals).
+BAKE_PLAIN_EXTENSIONS = {"KHR_materials_specular", "KHR_materials_ior"}
+
+
+def _blender_bakes(meta: dict[str, Any], normal_only: bool) -> str | None:
+    """What of this model tools_node/bake.mjs can't read and Blender's importer can, so Blender bakes it; None: nothing."""
+    if any(p.get("mode", 4) != 4 for m in meta.get("meshes", []) for p in m.get("primitives", [])):
+        return "strips, fans, lines or points"
+    if any("EXT_mesh_gpu_instancing" in n.get("extensions", {}) for n in meta.get("nodes", [])):
+        return "instances"
+    if normal_only and not meta.get("textures"):
+        return None  # its materials stay as they are
+    if any(set(t.get("extensions", {})) - {"EXT_texture_webp"} for t in meta.get("textures", [])):
+        return "a texture format"
+    for m in meta.get("materials", []):
+        odd = set(m.get("extensions", {})) - BAKE_PLAIN_EXTENSIONS
+        if odd:
+            return ", ".join(sorted(odd))
+        pbr = m.get("pbrMetallicRoughness", {})
+        for t in (pbr.get("baseColorTexture"), pbr.get("metallicRoughnessTexture"), m.get("normalTexture"), m.get("emissiveTexture")):
+            if t and (t.get("texCoord") or t.get("extensions")):
+                return "a second set of UVs or a texture transform"
+    return None
+
+
 def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Path | None = None, quick: bool = False,
-          fill: bool = False, height: bool = False) -> dict[str, Any]:
+          fill: bool = False, height: bool = False, far: float = 0.0) -> dict[str, Any]:
     """Bake the original's look onto the cut in place: Blender (tools_blender/bake.py) makes new UVs and
     bakes base colour, roughness, metalness and a normal map carrying the shape the cut took away, then
     tools_node/graft.mjs puts them into the cut itself, so its nodes, skins, clips and morph targets stay
@@ -1323,10 +1426,17 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     `high`: the original already unpacked, when the caller bakes several times. `quick`: for the budget search,
     the normal map without its doubled size: the look reads the same (mech 6.13, knight 0.68 and 0.69, pistol 1.09),
     for less time and memory. The kept bake (not `quick`) first turns the cut's diagonals to lie on the original
-    better (game_turn), then smooths steps the original has not got, thin dark lines (game_steps). The search's
-    quick bakes skip both, so the budget picks stay as they were. `fill`: paint the empty texture between islands
+    better (game_turn), then smooths steps the original has not got, thin dark lines (game_steps), keeps both
+    faces of parts cut flat (_both_sides) and bakes again what met the back of a sheet (bake.py, backs). The search's
+    quick bakes skip all four, so their numbers stay as they were. `fill`: paint the empty texture between islands
     too (bake.py), for the far LOD levels' small textures. `height`: also a height map for parallax (bake.py), returned
-    as info["height"] with its file ("path", the caller's to keep or delete) and the depth Godot's parallax wants."""
+    as info["height"] with its file ("path", the caller's to keep or delete) and the depth Godot's parallax wants.
+    `far`: how far the cut stands off the original at most, as a share of its size: holes the rays left empty are baked
+    again with longer ones, up to that (bake.py, far). The rays are cast by tools_node/bake.mjs, Blender only unwraps;
+    the height map and what _blender_bakes names are Blender's whole. The quick bakes went to bake.mjs too (2026-12-07):
+    on 17 search looks over 11 models (dog to statue) the judge's verdict was the same every time, its numbers within
+    0.05 but the statue's 6.75 -> 6.32 (both under 7), and a look took half the time (882 -> 422 s in all). Whole auto
+    jobs on a quiet PC: dog 195 -> 173 s, mech 174 -> 155, bust 216 -> 194; the same rungs looked at, the same bytes out."""
     turned = steps = None
     if not quick:
         from studio_bridge.game_steps import load_original, smooth_steps
@@ -1341,21 +1451,44 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     fd, name = tempfile.mkstemp(suffix=".glb")
     os.close(fd)
     baked = Path(name)
-    heavy_copy, light_copy = _without_skin(plain), _without_skin(out_path)
+    heavy_copy, light_copy = _without_skin(plain), _without_skin(out_path, labelled=True)
+    both = light_copy
+    heavy_both = heavy_copy
     try:
-        done = subprocess.run(
-            [_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--",
-             str(heavy_copy), str(light_copy), str(work), json.dumps({"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": not _has_colour(_glb_json(in_path)), **({"normalSuper": 1} if quick else {}), **({"fill": True} if fill else {}), **({"height": True} if height else {})})],
-            capture_output=True,
-            text=True,
-            timeout=900,
-        )
-        lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
-        if done.returncode != 0 or not lines:
-            raise RuntimeError(f"could not bake the textures: {(done.stderr or done.stdout).strip()[-300:]}")
+        if not quick:
+            both, heavy_both = _both_sides(light_copy, sheets=True), _both_sides(heavy_copy)
+        normal_only = not _has_colour(_glb_json(in_path))
+        own = not height and _blender_bakes(_glb_json(heavy_both), normal_only) is None
+        settings = {"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": normal_only,
+                    **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}),
+                    **({"height": True} if height else {}), **({"far": far} if far and not quick else {}), **({"unwrapOnly": True} if own else {})}
+        if not quick:  # the search's looks are judged without it (game_look draws no occlusion), so they skip it
+            gltf = _glb_json(in_path)
+            morphs = any(p.get("targets") for m in gltf.get("meshes", []) for p in m.get("primitives", []))
+            settings["ao"] = AO_FAR_MORPHS if morphs and not gltf.get("skins") else AO_FAR
+            if gltf.get("skins"):  # a mesh's skin, by the mesh's index: the bake's copy has lost its nodes' skins
+                settings["meshSkin"] = {}
+                for node in gltf.get("nodes", []):
+                    if "skin" in node and "mesh" in node:
+                        settings["meshSkin"].setdefault(str(node["mesh"]), node["skin"])
+        files = [str(heavy_both), str(both), str(work)]
+        commands = [[_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--", *files, json.dumps(settings)]]
+        if own:
+            commands.append([shutil.which("node") or "node", str(TOOLS_NODE / "bake.mjs"), files[0], files[2], json.dumps(settings)])
+        started = time.monotonic()
+        for command in commands:
+            try:  # the whole tree: Blender's own node helpers go with it
+                done = _run_tree(command, None, max(1, BAKE_LIMIT_S - (time.monotonic() - started)), None)
+            except subprocess.TimeoutExpired:  # a RuntimeError, so the plain cut is kept (_best_of)
+                raise RuntimeError(f"could not bake the textures in {BAKE_LIMIT_S // 60} minutes") from None
+            lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
+            if done.returncode != 0 or not lines:
+                raise RuntimeError(f"could not bake the textures: {(done.stderr or done.stdout).strip()[-300:]}")
         info = json.loads(lines[-1])["bake"]
+        if own:
+            info["seconds"] = round(time.monotonic() - started, 1)  # with the unwrap
         grafted = subprocess.run(
-            [shutil.which("node") or "node", str(TOOLS_NODE / "graft.mjs"), str(out_path), str(work), str(baked)],
+            [shutil.which("node") or "node", str(TOOLS_NODE / "graft.mjs"), str(out_path), str(work), str(baked), *(["quick"] if quick else [])],
             capture_output=True,
             text=True,
             timeout=600,
@@ -1388,7 +1521,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
         raise RuntimeError(f"could not bake the textures: {type(exc).__name__}") from exc
     finally:
         shutil.rmtree(work, ignore_errors=True)
-        for path in {baked, plain, heavy_copy, light_copy} - {in_path, high, out_path}:
+        for path in {baked, plain, heavy_copy, light_copy, both, heavy_both} - {in_path, high, out_path}:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
@@ -1401,7 +1534,10 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
 # picture differs at a glance (game_look.noticeablePct). That reproduces all six marks: camera, drill and
 # watch 20k, mech and scorpion 35k, the sword untouched. With normal-map baking the floor should come down.
 AUTO_FLOOR_TRIS = 20000
-AUTO_BUDGETS = (20000, 35000, 42000, 50000, 60000, 75000, 100000, 150000, 200000)
+# 27k: from the floor up no step is over x1.35 (35k -> 42k -> ... are x1.2-1.33), where 20k -> 35k was x1.75: a model
+# whose 20k cut failed went to 35k with nothing between (ABeautifulGame: 17.6k too tangled, then 31.3k, 2026-12-04).
+# The marks by eye stand: 27k only gives a pick between two rungs already judged.
+AUTO_BUDGETS = (20000, 27000, 35000, 42000, 50000, 60000, 75000, 100000, 150000, 200000)
 NOTICEABLE_OK_PCT = 5.5
 
 # What looked crumpled under 20k was the shading, not the outline: camera and drill at 10k differ in 1-2% of
@@ -1794,6 +1930,9 @@ def _mended(in_path: Path) -> dict[str, Any] | None:
     path = Path(name)
     done = subprocess.run([node, str(TOOLS_NODE / "repair.mjs"), str(in_path), name], capture_output=True, text=True, timeout=600)
     lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
+    if done.returncode == 3:  # nothing to work on: the reason is for the user
+        path.unlink(missing_ok=True)
+        raise ValueError(done.stderr.strip().splitlines()[-1][:300])
     if done.returncode != 0 or not lines:
         path.unlink(missing_ok=True)
         raise RuntimeError(f"could not read the model: {(done.stderr or done.stdout).strip()[-300:]}")
@@ -1804,6 +1943,10 @@ def _mended(in_path: Path) -> dict[str, Any] | None:
     steps = []
     if result.get("relabelled"):
         steps.append(f"read {result['relabelled']} textures by their content: the file named the wrong image format for them (as Godot and browsers do)")
+    if result.get("broken"):
+        steps.append(f"removed {result['broken']} triangles with a corner at no real place (a coordinate that is NaN or infinite: glTF forbids it, nothing can draw it)")
+    if result.get("normals"):
+        steps.append(f"made {result['normals']} normals new from the faces around them (they pointed nowhere: NaN, infinite or zero, which an engine draws black)")
     if result.get("duplicates"):
         steps.append(f"removed {result['duplicates']} duplicate triangles (the same triangle twice: it flickers in an engine and spends the budget)")
     if result["stitched"]:
@@ -2076,21 +2219,29 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
             deviation, _ = reference.compare(out_path, result["shift"])
         see = {k: v for k, v in holes.items() if k != "originalFaces"}
 
+    # The shape measuring is done: its copy of the original goes before the bake and the look load their own, or a huge
+    # model sits in memory twice (sphere_5M: 5.2 GB held through the bake, its peak 11 GB, 2026-12-08).
+    import gc
+
+    reference = original = lost = None  # noqa: F841
+    gc.collect()
+
     height = None
     if job.get("forBake"):
         baked = _bake(in_path, out_path, result["shift"], job["textureSize"], fill=bool(params.get("fill")),
-                      height=bool(params.get("height")))
+                      height=bool(params.get("height")), far=max(deviation["maxPct"], deviation.get("lostMaxPct") or 0) / 100)
         height = baked.get("height")
         if params.get("height"):
             steps.append(f"height map baked for parallax: grooves of the original down to {height['depthMm']:g} mm under the light surface "
                          "(white the surface, black the deepest; an engine's parallax reads it, glTF has no place for it, so it comes as height.png)"
                          if height else "no height map: nothing of the original lies under the light surface")
-        steps.append(f"normal map baked from the original onto new UVs, the model's own colours kept ({baked['seconds']:g} s)" if baked.get("normalOnly")
+        ao = ", ambient occlusion" if baked.get("ao") else ""
+        steps.append(f"normal map{ao} baked from the original onto new UVs, the model's own colours kept ({baked['seconds']:g} s)" if baked.get("normalOnly")
                      else f"textures baked from the original onto new UVs: colour, roughness, metalness, normal map"
-                          f"{', glow' if 'emissive' in baked.get('passes', {}) else ''} ({baked['seconds']:g} s)")
+                          f"{', glow' if baked.get('glow') or 'emissive' in baked.get('passes', {}) else ''}{ao} ({baked['seconds']:g} s)")
         missed = baked.get("missedTexels") or [0, 0]
         if missed[0]:
-            steps.append(f"bake rays missed {missed[0]} texels: those baked again with longer rays, {missed[1]} still empty")
+            steps.append(f"bake rays missed {missed[0]} texels: those baked again with longer rays, {missed[1]} still met nothing")
         if baked.get("diagonalsTurned") or baked.get("stepsSmoothed"):
             steps.append(f"before baking: {baked.get('diagonalsTurned', 0)} diagonals turned to lie on the original better, "
                          f"{baked.get('stepsSmoothed', 0)} corners moved off sharp steps the original hasn't got")
@@ -2116,14 +2267,8 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
         report["extraFiles"] = {**(report.get("extraFiles") or {}), "height.png": height.pop("path")}
         after["height"] = height
 
-    # How it looks next to the original from six fixed views, and the picture of it for the page. The
-    # shape measuring is done: let its copy of the original go first, or a huge model sits in memory twice.
-    import gc
-
+    # How it looks next to the original from six fixed views, and the picture of it for the page.
     from studio_bridge.game_look import compare as look
-
-    reference = original = lost = None  # noqa: F841
-    gc.collect()
 
     fd, preview_name = tempfile.mkstemp(suffix=".png")
     os.close(fd)
@@ -2181,8 +2326,6 @@ MAX_RIG_TRIES = 3
 def _run_tree(cmd, cwd, timeout, env):
     """subprocess.run, but a timeout stops the whole process tree: autorig.py starts its own Blender server, and a
     server left behind would hold the port and stop the next job (autorig.py refuses a server it did not start)."""
-    import signal
-
     posix = os.name == "posix"
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             start_new_session=posix,
@@ -2190,10 +2333,7 @@ def _run_tree(cmd, cwd, timeout, env):
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        if posix:
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        _kill_tree(proc.pid)
         proc.communicate()
         raise
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
@@ -2285,9 +2425,30 @@ def _rss(pid: int) -> int:
     return total
 
 
+def _kill_tree(pid: int) -> None:
+    """Stop a process and everything it started (Blender, node, a pool of ray casters): killing the process alone
+    leaves its children running on, holding their memory. The process leads its own group (_child, _run_tree)."""
+    import signal
+
+    if os.name == "posix":
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+
+
 def _child(operation: str, in_path: str, out_path: str, params: dict[str, Any], result: str) -> None:
-    """Runs in its own process: the tool, and its report as JSON for the parent."""
-    report = OPERATIONS[operation](Path(in_path), Path(out_path), params)
+    """Runs in its own process: the tool, and its report as JSON for the parent; a refusal or failure goes back
+    the same way, so the user reads the tool's own reason."""
+    if os.name == "posix":
+        os.setsid()  # its own group: _kill_tree takes its Blender, node and pools with it
+    try:
+        report = OPERATIONS[operation](Path(in_path), Path(out_path), params)
+    except (ValueError, RuntimeError) as exc:
+        Path(result).write_text(json.dumps({"failed": type(exc).__name__, "reason": str(exc)}), encoding="utf-8")
+        return
     Path(result).write_text(json.dumps(report), encoding="utf-8")
 
 
@@ -2300,25 +2461,28 @@ def _guarded(operation: str, in_path: Path, out_path: Path, params: dict[str, An
     limit = TOOLS_MEMORY_GB * 2**30
     result = out_path.with_suffix(".report.json")
     proc = multiprocessing.get_context("spawn").Process(
-        target=_child, args=(operation, str(in_path), str(out_path), params, str(result)), daemon=True
-    )
+        target=_child, args=(operation, str(in_path), str(out_path), params, str(result))
+    )  # not a daemon: game_prep starts its own pool of processes
     proc.start()
     peak = 0
     try:
         while proc.is_alive():
             peak = max(peak, _rss(proc.pid))
             if peak > limit:
-                proc.kill()
-                proc.join()
                 raise MemoryLimitError(f"needed more than {TOOLS_MEMORY_GB:g} GB")
             time.sleep(0.5)
         proc.join()
         if proc.exitcode != 0 or not result.is_file():
             raise RuntimeError(f"the tool stopped unexpectedly (exit {proc.exitcode})")
         report = json.loads(result.read_text(encoding="utf-8"))
+        if "failed" in report:
+            raise (ValueError if report["failed"] == "ValueError" else RuntimeError)(report["reason"])
         report.setdefault("timings", {})["peakGb"] = round(peak / 2**30, 2)
         return report
     finally:
+        if proc.is_alive():  # stopped for memory, or this process was interrupted
+            _kill_tree(proc.pid)
+            proc.join()
         result.unlink(missing_ok=True)
 
 
@@ -2334,6 +2498,11 @@ def run_operation(operation: str, in_path: Path, params: dict[str, Any]) -> tupl
     params = params or {}
     if operation not in GUARDED:
         report = fn(in_path, out_path, params)
+    elif operation == "game_prep":
+        try:
+            report = _guarded(operation, in_path, out_path, params)
+        except MemoryLimitError as exc:
+            raise MemoryLimitError(f"This model is too heavy for the game tool (it {exc}). Try a version with fewer triangles.") from None
     else:
         try:
             report = _guarded(operation, in_path, out_path, params)

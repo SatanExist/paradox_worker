@@ -44,8 +44,8 @@ CASES = [
 RIG_CASES = [
     ("rig_operative", "auto_rig", "hunyuan_operative.glb", {"rigType": "human"}),
 ]
-# report fields that change from run to run on their own (clock time, temp paths) are left out of its fingerprint
-VOLATILE = ("sec", "time", "path", "tmp", "waited")
+# report fields that change from run to run on their own (clock time, memory peak, temp paths) are left out of its fingerprint
+VOLATILE = ("sec", "time", "path", "tmp", "waited", "peak")
 SECONDS = __import__("re").compile(r"\d+(?:\.\d+)? ?s(?![a-z])")  # "(155 s, 146.0 s of it ...)" in step texts
 
 

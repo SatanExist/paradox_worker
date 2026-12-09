@@ -9,6 +9,10 @@ normals into <out dir>, for tools_node/graft.mjs to put into the light model. Sa
 give the same pixels: Cycles on the CPU with a fixed seed and sample count, and the normal map turned into
 tangent space against tools_node/tangents.mjs (node on the PATH; "tangents" in the settings says where it is).
 Prints a JSON line on stdout.
+
+With "unwrapOnly" it stops before the rays: the heavy model isn't read, and the light one's corners with their new UVs go to
+<out dir> for tools_node/bake.mjs, which bakes the kept models many times faster (2026-12-03). What bake.mjs doesn't do
+(the height map, the budget search's quick bakes, the materials in tools_ops._blender_bakes) is baked here.
 """
 
 import json
@@ -20,11 +24,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import bmesh
 import bpy
 import numpy as np
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 argv = sys.argv[sys.argv.index("--") + 1:]
 HIGH, LOW, OUT = argv[:3]
@@ -33,6 +38,7 @@ SIZE = int(PARAMS.get("size", 2048))
 # A model coloured by its materials alone, no textures: only the normal map is baked, the materials stay.
 # Baked into one atlas, BrainStem's 59 flat colours came out 86% of the picture off.
 NORMAL_ONLY = bool(PARAMS.get("normalOnly"))
+UNWRAP_ONLY = bool(PARAMS.get("unwrapOnly"))
 # Rays per texel for the colour, metal-roughness and glow maps (EMIT passes: no light, only the heavy
 # surface's own texture read where the ray lands). 8 only spread each texel's ray over its own small square,
 # a little smoothing the texture already has: at 1 the colour came out 49 dB off 8 (mean 0.35/255), metal-
@@ -84,7 +90,7 @@ def imported(path):
             and not o.hide_render and not any(c.hide_render for c in o.users_collection)]
 
 
-high = imported(HIGH)
+high = [] if UNWRAP_ONLY else imported(HIGH)
 
 
 def spec_default_material(objects, path):
@@ -105,7 +111,8 @@ def spec_default_material(objects, path):
                         node.inputs["Roughness"].default_value = 1.0
 
 
-spec_default_material(high, HIGH)
+if not UNWRAP_ONLY:
+    spec_default_material(high, HIGH)
 # game.mjs stood the light one on the floor: move the heavy one the same way (glTF's Y up is Blender's Z).
 sx, sy, sz = PARAMS.get("shift", [0, 0, 0])
 for o in bpy.data.objects:
@@ -113,7 +120,19 @@ for o in bpy.data.objects:
         o.location += Vector((sx, -sz, sy))
 bpy.context.view_layer.update()
 low = imported(LOW)
-if not high or not low:
+# A part that repeats (one mesh placed at several nodes: chess pieces, wheels) is one mesh with one set of UVs, so its
+# places share texels: it is unwrapped and baked once, at its first place, as bakers treat instances. The other places
+# get a copy of their own and stay out of the bakes. Shared, the mesh could not be changed at all ("Modifiers cannot be
+# applied to multi-user data"): ABeautifulGame and NegativeScaleTest went unbaked (2026-12-04).
+unique = []
+for o in low:
+    if any(o.data == u.data for u in unique):
+        o.data = o.data.copy()
+        o.hide_render = True
+    else:
+        unique.append(o)
+low = unique
+if not low or not (high or UNWRAP_ONLY):
     raise SystemExit("no meshes to bake")
 
 # Morphing models are baked as they stand at rest, shape keys off. Rigged ones come here without their skin (tools_ops._without_skin).
@@ -122,8 +141,44 @@ for o in high + low:
     o.active_shape_key_index = 0
 bpy.context.view_layer.update()
 
+# The heavy model as one object. Selected-to-active runs the render engine once for each selected heavy object (Blender
+# 4.5 object_bake_api.cc: RE_bake_engine in a loop over the high-poly objects; where each ray lands is found once, for
+# all of them), and each run syncs the whole scene: ABeautifulGame's 49 parts made every pass 49 Cycles runs, 25-40 s a
+# pass whatever the texture size, 2-4 min a quick bake. Joined, as bakers take one high mesh per bake group (Marmoset),
+# it is one run a pass (two with mirrored parts, below). Each part as it renders (shape keys at rest), in its place in the world.
+if len(high) > 1:
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    pieces = []
+    for o in high:
+        piece = bpy.data.objects.new(o.name, bpy.data.meshes.new_from_object(o.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph))
+        scene_collection = bpy.context.scene.collection
+        scene_collection.objects.link(piece)
+        piece.matrix_world = o.matrix_world.copy()
+        pieces.append(piece)
+    for o in high:
+        mesh = o.data
+        bpy.data.objects.remove(o)
+        if not mesh.users:
+            bpy.data.meshes.remove(mesh)
+    # Mirrored parts (negative scale) join only each other: join moves a part's points into the kept one's space but
+    # does not turn its faces, so a mirrored part joined to a plain one came out inside out, its normals patchy
+    # (NegativeScaleTest); between two mirrored ones the move is not a mirror. Blender's own bake marks such a part
+    # flipped (is_flip_object), which the joined mirrored object still is.
+    high = []
+    for group in ([p for p in pieces if p.matrix_world.determinant() >= 0], [p for p in pieces if p.matrix_world.determinant() < 0]):
+        if not group:
+            continue
+        bpy.ops.object.select_all(action="DESELECT")
+        for piece in group:
+            piece.select_set(True)
+        bpy.context.view_layer.objects.active = group[0]
+        if len(group) > 1:
+            bpy.ops.object.join()
+        high.append(group[0])
+    bpy.context.view_layer.update()
+
 corners = [o.matrix_world @ Vector(c) for o in high for c in o.bound_box]
-extent = max(max(c[i] for c in corners) - min(c[i] for c in corners) for i in range(3)) or 1.0
+extent = max(max(c[i] for c in corners) - min(c[i] for c in corners) for i in range(3)) or 1.0 if corners else 1.0
 
 scene = bpy.context.scene
 scene.render.engine = "CYCLES"
@@ -268,6 +323,57 @@ for o in low:
 corner_normals, corner_tangents = np.vstack(corner_normals), np.vstack(corner_tangents)
 
 
+def write_corners():
+    """For every light mesh, each triangle corner as Blender holds it: position, normal (the smooth ones the normal map is
+    baked against) and new UV. tools_node/graft.mjs puts them into the light model itself; exporting from Blender instead
+    redid rigs: CesiumMan stood 57% off."""
+    meshes, corners = [], []
+    for o in low:
+        mesh = o.data
+        if any(len(poly.vertices) != 3 for poly in mesh.polygons):
+            raise SystemExit("the light model came in with faces that aren't triangles")
+        n = len(mesh.loops)
+        co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", co)
+        loop_vertex = np.empty(n, dtype=np.int64)
+        mesh.loops.foreach_get("vertex_index", loop_vertex)
+        normals = np.empty(n * 3, dtype=np.float32)
+        mesh.corner_normals.foreach_get("vector", normals)
+        uv = np.empty(n * 2, dtype=np.float32)
+        mesh.uv_layers.active.data.foreach_get("uv", uv)
+        corners.append(np.hstack([co.reshape(-1, 3)[loop_vertex], normals.reshape(-1, 3), uv.reshape(-1, 2)]).astype(np.float32))
+        meshes.append({"name": mesh.name, "corners": n})
+    np.vstack(corners).tofile(os.path.join(OUT, "corners.f32"))
+    with open(os.path.join(OUT, "corners.json"), "w") as fh:
+        json.dump(meshes, fh)
+    return corners
+
+
+if UNWRAP_ONLY:
+    rows, at = [], 0
+    for o, corner in zip(low, write_corners()):
+        n = len(corner)
+        loop_vertex = np.empty(n, dtype=np.int64)
+        o.data.loops.foreach_get("vertex_index", loop_vertex)
+        smooth = np.empty(len(o.data.vertices) * 3, dtype=np.float32)
+        o.data.vertex_normals.foreach_get("vector", smooth)  # Blender's bake sends its rays along these, across sharp edges too
+        m = np.array(o.matrix_world)
+        turned = np.linalg.inv(m[:3, :3]).T  # for normals
+        unit = lambda v: v / np.linalg.norm(v, axis=1, keepdims=True).clip(1e-20)
+        normals, tangent = corner_normals[at:at + n], corner_tangents[at:at + n]
+        if not np.array_equal(m[:3, :3], np.eye(3)):
+            normals = unit(normals @ turned.T)
+            tangent = np.hstack([unit(tangent[:, :3] @ m[:3, :3].T), tangent[:, 3:] * np.sign(np.linalg.det(m[:3, :3]))])
+        rows.append(np.hstack([corner[:, :3] @ m[:3, :3].T + m[:3, 3], unit(smooth.reshape(-1, 3)[loop_vertex] @ turned.T),
+                               normals, tangent, corner[:, 6:8]]).astype(np.float32))
+        at += n
+    np.vstack(rows).tofile(os.path.join(OUT, "light.f32"))
+    with open(os.path.join(OUT, "light.json"), "w") as fh:
+        json.dump({"margin": MARGIN, "reach": REACH, "overlapped": overlapped}, fh)
+    print(json.dumps({"unwrap": {"seconds": round(time.time() - t0, 1)}}))
+    sys.exit(0)
+
+
 def image(name, colour, size=None):
     img = bpy.data.images.new(name, size or BAKE, size or BAKE, alpha=False, float_buffer=False)
     img.colorspace_settings.name = "sRGB" if colour else "Non-Color"
@@ -306,6 +412,59 @@ for o in low:
     o.data.materials.clear()
     o.data.materials.append(target)
 
+# One object to bake into. Blender bakes selected-to-active into the active object only, so a light model of several
+# parts was baked part by part, and each bake loads the whole scene again: TextureTransformMultiTest, 29 parts, ran past
+# 3000 bakes and 15 minutes. Bakers bake all the parts of one texture set together (Marmoset's bake groups, the parts
+# joined in Blender, as Djh Bake Batcher does), and part by part Blender's margin around one part's islands can paint
+# over the next part's texels (Blender issue #83971). The parts are joined into a copy that only the bakes see, in world
+# space; the parts themselves stay as they are for write_corners and the light file. One part is its own target.
+if len(low) > 1:
+    pieces = []
+    for o in low:
+        piece = o.copy()
+        piece.data = o.data.copy()
+        piece.parent = None
+        piece.animation_data_clear()
+        scene.collection.objects.link(piece)
+        if piece.data.shape_keys:  # the rest shape stays (the bake sees it: show_only_shape_key, index 0)
+            piece.shape_key_clear()
+        piece.data.transform(o.matrix_world)
+        piece.matrix_world = Matrix.Identity(4)
+        pieces.append(piece)
+    bpy.ops.object.select_all(action="DESELECT")
+    for piece in pieces:
+        piece.select_set(True)
+    bpy.context.view_layer.objects.active = pieces[0]
+    bpy.ops.object.join()
+    targets = [pieces[0]]
+    for o in low:
+        o.hide_render = True
+    # The joined copy's object space is world space: the corners' normals and tangents too, for to_tangent.
+    at = 0
+    for o in low:
+        n = len(o.data.loops)
+        m = np.array(o.matrix_world)[:3, :3]
+        if not np.array_equal(m, np.eye(3)):
+            unit = lambda v: v / np.linalg.norm(v, axis=1, keepdims=True).clip(1e-20)
+            corner_normals[at:at + n] = unit(corner_normals[at:at + n] @ np.linalg.inv(m))
+            corner_tangents[at:at + n, :3] = unit(corner_tangents[at:at + n, :3] @ m.T)
+            corner_tangents[at:at + n, 3] *= np.sign(np.linalg.det(m))
+        at += n
+else:
+    targets = low
+
+
+def high_materials():
+    """Each of the heavy model's materials once. Parts share materials (a repeated mesh always does): shine_packed run
+    twice on one material left it glowing after unshine (the second undo put back the first one's glow), and the
+    repeated chess pieces came out baked white (ABeautifulGame, 2026-12-04)."""
+    found = []
+    for o in high:
+        for material in o.data.materials:
+            if material is not None and material not in found:
+                found.append(material)
+    return found
+
 
 def principled(material):
     return next((n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if material and material.use_nodes else None
@@ -317,7 +476,7 @@ def run(kind, img, margin=None, **extra):
     bpy.ops.object.select_all(action="DESELECT")
     for o in high:
         o.select_set(True)
-    for i, o in enumerate(low):
+    for i, o in enumerate(targets):
         o.select_set(True)
         bpy.context.view_layer.objects.active = o
         bpy.ops.object.bake(type=kind, use_clear=(i == 0), margin=margin, **extra)
@@ -341,7 +500,7 @@ def run_self(img, margin, show=None):
         o.hide_render = True
     try:
         bpy.ops.object.select_all(action="DESELECT")
-        for i, o in enumerate(low):
+        for i, o in enumerate(targets):
             o.select_set(True)
             bpy.context.view_layer.objects.active = o
             bpy.ops.object.bake(type="EMIT", use_selected_to_active=False, use_clear=(i == 0), margin=margin)
@@ -367,22 +526,36 @@ def to_tangent(normal, where):
     # A texel whose ray met nothing Blender leaves out of the bake for its margin to fill from the neighbours (here in
     # object space, before the turn); left out of that too, it stays flat, as Blender clears a normal map.
     use = on & (normal[..., 3] > 0.5)
-    first = 3 * (triangle[use] - 1)
-    w0, w1 = where[..., 0][use].astype(np.float64), where[..., 1][use].astype(np.float64)
+    # A piece of the texels at a time, on several threads: the same numbers, and they fit the processor's cache.
+    texels = np.flatnonzero(use)
+    flat_out, flat_triangle = out.reshape(-1, 4), triangle.ravel()
+    flat_normal, flat_where = normal.reshape(-1, normal.shape[-1]), where.reshape(-1, where.shape[-1])
+
+    def piece(at):
+        flat_out[at, :3] = turned_normals(flat_normal[at], flat_where[at], flat_triangle[at])
+
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        list(pool.map(piece, [texels[k:k + 65536] for k in range(0, len(texels), 65536)]))
+    return out
+
+
+def turned_normals(normal, where, triangle):
+    """to_tangent's numbers for a list of texels."""
+    first = 3 * (triangle - 1)
+    w0, w1 = where[:, 0].astype(np.float64), where[:, 1].astype(np.float64)
     w = np.stack([w0, w1, 1.0 - w0 - w1], -1)[..., None]
     corners = first[:, None] + np.arange(3)
     nn = (w * corner_normals[corners]).sum(1)
     tt = (w * corner_tangents[corners][..., :3]).sum(1)
     sign = np.where((w[..., 0] * corner_tangents[corners][..., 3]).sum(1) < 0, -1.0, 1.0)
     bb = np.cross(nn, tt) * sign[:, None]
-    g = normal[use][:, :3].astype(np.float64) * 2.0 - 1.0
+    g = normal[:, :3].astype(np.float64) * 2.0 - 1.0
     # tangent * x + bitangent * y + normal * z = g, solved by the adjugate: the inverse's rows are bitangent x normal,
     # normal x tangent and tangent x bitangent over the determinant (only its sign matters, normalised after).
     v = np.stack([(np.cross(bb, nn) * g).sum(-1), (np.cross(nn, tt) * g).sum(-1), (np.cross(tt, bb) * g).sum(-1)], -1)
     v *= np.sign((tt * np.cross(bb, nn)).sum(-1))[:, None]
     v /= np.linalg.norm(v, axis=-1, keepdims=True)
-    out[use, :3] = (v * 0.5 + 0.5 + 1e-5).astype(np.float32)
-    return out
+    return (v * 0.5 + 0.5 + 1e-5).astype(np.float32)
 
 
 def bake_normal(img, need=None):
@@ -400,7 +573,7 @@ def bake_normal(img, need=None):
     normal, where = float_image("normal_object", side), float_image("normal_where", side)
     turned, edged = float_image("normal_tangent", side), float_image("normal_edged", side)
     uvs = []
-    for o in low:
+    for o in targets:
         uv = np.empty(len(o.data.loops) * 2, dtype=np.float64)
         o.data.uv_layers.active.data.foreach_get("uv", uv)
         uvs.append(uv)
@@ -411,7 +584,7 @@ def bake_normal(img, need=None):
             if need is not None and not need[y * part:(y + 1) * part, x * part:(x + 1) * part].any():
                 continue
             if parts > 1:
-                for o, uv in zip(low, uvs):
+                for o, uv in zip(targets, uvs):
                     moved = uv.copy()
                     moved[0::2] = (uv[0::2] * whole - x * part + pad) / side
                     moved[1::2] = (uv[1::2] * whole - y * part + pad) / side
@@ -427,7 +600,7 @@ def bake_normal(img, need=None):
             got[..., 3] = 1.0
             done[y * part:(y + 1) * part, x * part:(x + 1) * part] = got[pad:pad + part, pad:pad + part]
     if parts > 1:
-        for o, uv in zip(low, uvs):
+        for o, uv in zip(targets, uvs):
             o.data.uv_layers.active.data.foreach_set("uv", uv)
             o.data.update()
     img.pixels.foreach_set(done.ravel())
@@ -437,21 +610,20 @@ def bake_normal(img, need=None):
 
 def shine(socket_name):
     """Make the heavy model glow with one of its inputs (as it is, texture or value) and nothing else."""
-    for o in high:
-        for material in o.data.materials:
-            p = principled(material)
-            if not p:
-                continue
-            tree = material.node_tree
-            for link in list(p.inputs["Emission Color"].links):
-                tree.links.remove(link)
-            given = p.inputs[socket_name]
-            if given.links:
-                tree.links.new(given.links[0].from_socket, p.inputs["Emission Color"])
-            else:
-                v = given.default_value
-                p.inputs["Emission Color"].default_value = tuple(v) if hasattr(v, "__len__") else (v, v, v, 1)
-            p.inputs["Emission Strength"].default_value = 1.0
+    for material in high_materials():
+        p = principled(material)
+        if not p:
+            continue
+        tree = material.node_tree
+        for link in list(p.inputs["Emission Color"].links):
+            tree.links.remove(link)
+        given = p.inputs[socket_name]
+        if given.links:
+            tree.links.new(given.links[0].from_socket, p.inputs["Emission Color"])
+        else:
+            v = given.default_value
+            p.inputs["Emission Color"].default_value = tuple(v) if hasattr(v, "__len__") else (v, v, v, 1)
+        p.inputs["Emission Strength"].default_value = 1.0
 
 
 def shine_packed():
@@ -459,27 +631,26 @@ def shine_packed():
     the texture that took two (a roughness pass, then metalness as light). Returns what to undo: the model's own
     emission is baked after this."""
     undo = []
-    for o in high:
-        for material in o.data.materials:
-            p = principled(material)
-            if not p:
-                continue
-            tree = material.node_tree
-            colour, strength = p.inputs["Emission Color"], p.inputs["Emission Strength"]
-            sources = [link.from_socket for link in colour.links]
-            for link in list(colour.links):
-                tree.links.remove(link)
-            mix = tree.nodes.new("ShaderNodeCombineColor")
-            mix.inputs["Red"].default_value = 0.0
-            for socket_name, channel in (("Roughness", "Green"), ("Metallic", "Blue")):
-                given = p.inputs[socket_name]
-                if given.links:
-                    tree.links.new(given.links[0].from_socket, mix.inputs[channel])
-                else:
-                    mix.inputs[channel].default_value = given.default_value
-            tree.links.new(mix.outputs["Color"], colour)
-            undo.append((tree, p, sources, tuple(colour.default_value), strength.default_value, mix))
-            strength.default_value = 1.0
+    for material in high_materials():
+        p = principled(material)
+        if not p:
+            continue
+        tree = material.node_tree
+        colour, strength = p.inputs["Emission Color"], p.inputs["Emission Strength"]
+        sources = [link.from_socket for link in colour.links]
+        for link in list(colour.links):
+            tree.links.remove(link)
+        mix = tree.nodes.new("ShaderNodeCombineColor")
+        mix.inputs["Red"].default_value = 0.0
+        for socket_name, channel in (("Roughness", "Green"), ("Metallic", "Blue")):
+            given = p.inputs[socket_name]
+            if given.links:
+                tree.links.new(given.links[0].from_socket, mix.inputs[channel])
+            else:
+                mix.inputs[channel].default_value = given.default_value
+        tree.links.new(mix.outputs["Color"], colour)
+        undo.append((tree, p, sources, tuple(colour.default_value), strength.default_value, mix))
+        strength.default_value = 1.0
     return undo
 
 
@@ -495,12 +666,11 @@ def unshine(undo):
 def glows():
     """Whether the heavy model gives off light of its own: Rodin's models carry all their colour that way
     (black base colour, the picture in the emissive texture), and baked without it the pump came out black."""
-    for o in high:
-        for material in o.data.materials:
-            p = principled(material)
-            if p and p.inputs["Emission Strength"].default_value > 0 and (
-                    p.inputs["Emission Color"].links or any(p.inputs["Emission Color"].default_value[:3])):
-                return True
+    for material in high_materials():
+        p = principled(material)
+        if p and p.inputs["Emission Strength"].default_value > 0 and (
+                p.inputs["Emission Color"].links or any(p.inputs["Emission Color"].default_value[:3])):
+            return True
     return False
 
 
@@ -575,7 +745,7 @@ def set_aside():
     gives the face)."""
     table = np.zeros((BAKE + 1, BAKE + 1), dtype=np.int64)
     table[1:, 1:] = missed.cumsum(0).cumsum(1)
-    for o in low:
+    for o in targets:
         uv = np.empty(len(o.data.loops) * 2, dtype=np.float64)
         o.data.uv_layers.active.data.foreach_get("uv", uv)
         tri = uv.reshape(-1, 3, 2) * BAKE - 0.5
@@ -588,7 +758,7 @@ def set_aside():
 
 
 def back_from_aside():
-    for o in low:
+    for o in targets:
         o.data.polygons.foreach_set("material_index", np.zeros(len(o.data.polygons), dtype=np.int32))
         o.data.materials.pop(index=len(o.data.materials) - 1)
         o.data.update()
@@ -615,6 +785,134 @@ def again_longer(name, img, bake_it):
     bpy.data.images.remove(longer)
 
 
+# A cut to a few hundred triangles stands off the original by more than the longer rays reach: those texels stayed
+# empty, black in colour and 0 in roughness, so the barrel at 500 triangles showed black holes and glossy "metal" patches
+# (2026-12-02). "far" is how far the cut stands off the original at most, measured (share of the size): the holes are
+# baked again with rays twice as long each time, up to that and no further, so a ray does not look past what the cut can
+# have moved. Texels next to a met one (islands' edges) take its value, as a baker's dilation does. Barrel at 100:
+# 24.40 -> 10.83 % noticeable, at 500 3.72 -> 3.38; nothing empty (chest, pump at 5k), the same bytes. The budget
+# search's quick bakes go without, so its numbers stay (2026-12-03).
+FAR = float(PARAMS.get("far") or 0)
+rungs, whole_cover, met_first, met_long = [], None, None, None
+
+
+def hits(reach, need=None):
+    """Texels whose ray meets the heavy model within reach (no margin); need: only the faces over those are asked."""
+    global missed
+    img = float_image("hits", BAKE)
+    set_reach(reach)
+    scene.cycles.samples = NORMAL_SAMPLES
+    keep, missed = missed, need
+    if need is not None:
+        set_aside()
+    try:
+        run("POSITION", img, margin=0)
+    finally:
+        if need is not None:
+            back_from_aside()
+        missed = keep
+        set_reach(REACH)
+        scene.cycles.samples = SAMPLES
+    a = rgba(img)[..., 3] > 0.5
+    bpy.data.images.remove(img)
+    return a & (whole_cover if need is None else need)
+
+
+def plan_far(taken):
+    """Islands' own texels no ray met: near a met one (the edges) they take its value, as Blender's margin does; real
+    holes are asked again with longer and longer rays."""
+    global whole_cover, met_first, met_long
+    img = float_image("cover", BAKE)
+    run_self(img, 0)
+    whole_cover = np.rint(rgba(img)[..., 2]) >= 1
+    bpy.data.images.remove(img)
+    met_first = hits(REACH)
+    asked = taken & whole_cover & ~met_first
+    met_long = hits(LONG_REACH * REACH, asked) if asked.any() else asked
+    good = met_first | met_long
+    need = whole_cover & ~good & ~grown(good, MARGIN) & covered(BAKE)
+    if need.any():  # with the hole its rim, or the rim would be the neighbour's smear
+        need = grown(need, MARGIN + 1) & whole_cover & ~good
+    reach = 2 * LONG_REACH
+    while need.any() and reach / 2 * REACH < FAR:
+        now = need & hits(reach * REACH, need)
+        if now.any():
+            rungs.append((reach, now))
+        need &= ~now
+        reach *= 2
+
+
+_source = {}
+
+
+def spread(img, good, ring):
+    """Empty texels inside take the nearest good one's value; the margin around islands too, where that nearest one
+    was not met by the first rays (Blender filled the margin from those alone)."""
+    side = img.size[0] // BAKE
+    if side not in _source:
+        up = lambda x: np.repeat(np.repeat(x, side, 0), side, 1)
+        fine, want = up(good), up((whole_cover | ring) & ~good)
+        h, w = fine.shape
+        at = np.where(fine.ravel(), np.arange(fine.size, dtype=np.int32), np.int32(-1))
+        todo = np.flatnonzero(want)
+        while todo.size:  # a step out at a time; only the texels still empty are looked at
+            y, x = np.divmod(todo, w)
+            got = np.full(todo.size, -1)
+            for near in ((y - 1) % h * w + x, (y + 1) % h * w + x, y * w + (x - 1) % w, y * w + (x + 1) % w):
+                got = np.where(got < 0, at[near], got)
+            met = got >= 0
+            if not met.any():
+                break
+            at[todo[met]] = got[met]
+            todo = todo[~met]
+        t = np.flatnonzero(want.ravel() & (at >= 0))
+        f = at[t]
+        use = up(whole_cover).ravel()[t] | ~up(met_first).ravel()[f]
+        _source[side] = t[use], f[use]
+    to, frm = _source[side]
+    a = rgba(img).reshape(-1, 4)
+    a[to] = a[frm]
+    img.pixels.foreach_set(a.ravel())
+
+
+def grown(mask, n):
+    """The mask with n texels more around it."""
+    for _ in range(n):
+        m = mask.copy()
+        m[1:] |= mask[:-1]; m[:-1] |= mask[1:]; m[:, 1:] |= mask[:, :-1]; m[:, :-1] |= mask[:, 1:]
+        mask = m
+    return mask
+
+
+def far(name, img, bake_it):
+    """The planned holes in one map, then what is still empty from the nearest texel met."""
+    global missed, LONG_REACH
+    if whole_cover is None:
+        return
+    keep, keep_reach = missed, LONG_REACH
+    for k, mask in rungs:
+        missed, LONG_REACH = mask, k
+        if name == "normal" and img.size[0] > BAKE:  # at the colour maps' size: one pass, not a quarter at a time
+            small = image("normal_far", False)
+            again_longer(name, small, bake_it)
+            y, x = np.nonzero(mask)
+            got, n = rgba(small)[y, x], img.size[0] // BAKE
+            bpy.data.images.remove(small)
+            a = rgba(img)
+            for i in range(n):
+                for j in range(n):
+                    a[y * n + i, x * n + j] = got
+            img.pixels.foreach_set(a.ravel())
+            del a
+            continue
+        again_longer(name, img, bake_it)
+    missed, LONG_REACH = keep, keep_reach
+    filled = met_first | met_long
+    for _, mask in rungs:
+        filled = filled | mask
+    spread(img, filled, grown(whole_cover, MARGIN) & ~whole_cover)
+
+
 t = time.time()
 maps["normal"] = image("normal", False, BAKE * NORMAL_SUPER)
 scene.cycles.samples = NORMAL_SAMPLES
@@ -622,6 +920,41 @@ bake_normal(maps["normal"])
 scene.cycles.samples = SAMPLES
 timings["normal"] = round(time.time() - t, 1)
 missed_first = missed_left = 0
+
+
+# A ray can meet the back of a sheet: where the cut lies deeper than REACH under the original's outer sheet, the ray
+# starts between the outer and the inner one and goes into the inner one from behind. Nothing seen from outside is
+# there, and it drew round dark patches (the knight's back, the chest's spikes, 2026-12-02): the TILT cap below only
+# bends what came back. Such a texel counts as missed, as bakers do it (Marmoset's Ignore Backfaces): it is baked again
+# with the longer rays, and taken only where those meet a front. In the normal map the islands' edges and margins
+# count too, or the patch may stay as a thin line along a seam; not in the colour maps, where longer rays met other
+# parts there (the mech at 20k close up 1.55 -> 1.72 %, 1.58 so). A real fold, turned over for the longer rays as well, stays for TILT.
+# Texels left flat (misses, below) come out of the same pass: a second one took the knight 19 s more.
+behind = longer = None
+behind_first = behind_left = 0
+if PARAMS.get("backs"):
+    t = time.time()
+    side = maps["normal"].size[0] // BAKE
+    first = rgba(maps["normal"]).copy()
+    back = first[..., 2] < 0.5
+    missed = back.reshape(BAKE, side, BAKE, side).any(axis=(1, 3))
+    behind_first = int(missed.sum())
+    if not NORMAL_ONLY:
+        flat = (np.abs(first[..., :3] - (0.5, 0.5, 1.0)) < 0.6 / 255).all(-1)
+        missed |= covered(BAKE) & flat.reshape(BAKE, side, BAKE, side).any(axis=(1, 3))
+    if behind_first:
+        scene.cycles.samples = NORMAL_SAMPLES
+        again_longer("normal", maps["normal"], bake_normal)
+        scene.cycles.samples = SAMPLES
+        longer = rgba(maps["normal"]).copy()
+        met = back & (longer[..., 2] > 0.5) & ~(np.abs(longer[..., :3] - (0.5, 0.5, 1.0)) < 0.6 / 255).all(-1)
+        first[met] = longer[met]
+        maps["normal"].pixels.foreach_set(first.ravel())
+        behind = met.reshape(BAKE, side, BAKE, side).any(axis=(1, 3))
+        behind &= covered(BAKE)
+        behind_left = int((back & ~met).reshape(BAKE, side, BAKE, side).any(axis=(1, 3)).sum())
+    missed = None
+    timings["normalBehind"] = round(time.time() - t, 1)
 
 
 def misses():
@@ -640,16 +973,30 @@ if not NORMAL_ONLY:
     undo = shine_packed()
     maps["metallicRoughness"] = image("metallicRoughness", False)
     run("EMIT", maps["metallicRoughness"])
-    missed = misses()
+    missed = empty = misses()
     missed_first = int(missed.sum())
+    if behind is not None:
+        missed = missed | behind  # the other maps read the back there too
+    if missed_first and FAR:
+        tf = time.time()
+        plan_far(missed)
+        timings["farPlan"] = round(time.time() - tf, 1)
     again_longer("metallicRoughness", maps["metallicRoughness"], lambda img, need: run("EMIT", img))
+    far("metallicRoughness", maps["metallicRoughness"], lambda img, need: run("EMIT", img))
     unshine(undo)
     timings["metallicRoughness"] = round(time.time() - t, 1)
     t = time.time()
     scene.cycles.samples = NORMAL_SAMPLES
-    again_longer("normal", maps["normal"], bake_normal)
+    if longer is None:
+        again_longer("normal", maps["normal"], bake_normal)
+    elif empty.any():
+        where = np.repeat(np.repeat(empty, side, axis=0), side, axis=1)
+        first = rgba(maps["normal"]).copy()
+        first[where] = longer[where]
+        maps["normal"].pixels.foreach_set(first.ravel())
+    far("normal", maps["normal"], bake_normal)
     scene.cycles.samples = SAMPLES
-    missed_left = int((missed & misses()).sum())
+    missed_left = int((empty & misses()).sum())
     timings["normalLonger"] = round(time.time() - t, 1)
 
 # Its own glow before shine() below rewires the emission to bake the other maps.
@@ -658,6 +1005,7 @@ if not NORMAL_ONLY and glows():
     maps["emissive"] = image("emissive", True)
     run("EMIT", maps["emissive"])
     again_longer("emissive", maps["emissive"], lambda img, need: run("EMIT", img))
+    far("emissive", maps["emissive"], lambda img, need: run("EMIT", img))
     timings["emissive"] = round(time.time() - t, 1)
 
 # Base colour is baked as light the heavy model gives off too: Cycles' diffuse colour pass is base colour x
@@ -668,6 +1016,7 @@ for name, socket_name, colour in [] if NORMAL_ONLY else [("baseColor", "Base Col
     maps[name] = image(name, colour)
     run("EMIT", maps[name])
     again_longer(name, maps[name], lambda img, need: run("EMIT", img))
+    far(name, maps[name], lambda img, need: run("EMIT", img))
     timings[name] = round(time.time() - t, 1)
 
 # The normal map tilts the light model's surface at most TILT degrees. Steeper texels are rays that met the
@@ -716,7 +1065,7 @@ if HEIGHT:
         bake.use_selected_to_active = False
         try:
             bpy.ops.object.select_all(action="DESELECT")
-            for i, o in enumerate(low):
+            for i, o in enumerate(targets):
                 o.select_set(True)
                 bpy.context.view_layer.objects.active = o
                 bpy.ops.object.bake(type=kind, use_clear=(i == 0), margin=MARGIN)
@@ -841,9 +1190,6 @@ for img in maps.values():
         img.scale(SIZE, SIZE)
 
 
-# Out go the baked maps and, for every light mesh, each triangle corner as Blender holds it: position,
-# normal (the smooth ones the normal map was baked against) and new UV. tools_node/graft.mjs puts them
-# into the light model itself; exporting from Blender instead redid rigs: CesiumMan stood 57% off.
 for name in ("normal",) if NORMAL_ONLY else ("baseColor", "metallicRoughness", "normal", *(("emissive",) if "emissive" in maps else ())):
     img = maps[name]
     img.filepath_raw = os.path.join(OUT, name + ".png")
@@ -851,24 +1197,5 @@ for name in ("normal",) if NORMAL_ONLY else ("baseColor", "metallicRoughness", "
     img.save()
 if height:
     png16(os.path.join(OUT, "height.png"), rgba(height.pop("image"))[..., 0])
-meshes = []
-corners = []
-for o in low:
-    mesh = o.data
-    if any(len(poly.vertices) != 3 for poly in mesh.polygons):
-        raise SystemExit("the light model came in with faces that aren't triangles")
-    n = len(mesh.loops)
-    co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
-    mesh.vertices.foreach_get("co", co)
-    loop_vertex = np.empty(n, dtype=np.int64)
-    mesh.loops.foreach_get("vertex_index", loop_vertex)
-    normals = np.empty(n * 3, dtype=np.float32)
-    mesh.corner_normals.foreach_get("vector", normals)
-    uv = np.empty(n * 2, dtype=np.float32)
-    mesh.uv_layers.active.data.foreach_get("uv", uv)
-    corners.append(np.hstack([co.reshape(-1, 3)[loop_vertex], normals.reshape(-1, 3), uv.reshape(-1, 2)]).astype(np.float32))
-    meshes.append({"name": mesh.name, "corners": n})
-np.vstack(corners).tofile(os.path.join(OUT, "corners.f32"))
-with open(os.path.join(OUT, "corners.json"), "w") as fh:
-    json.dump(meshes, fh)
-print(json.dumps({"bake": {"size": SIZE, "normalOnly": NORMAL_ONLY, "supersample": SUPER, "samples": SAMPLES, "reachPct": REACH * 100, "overlappedFaces": overlapped, "missedTexels": [missed_first, missed_left], "steepPct": round(100 * float(steep.mean()), 3) if steep.size else 0.0, "seconds": round(time.time() - t0, 1), "passes": timings, **({"height": height} if height else {})}}))
+write_corners()
+print(json.dumps({"bake": {"size": SIZE, "normalOnly": NORMAL_ONLY, "supersample": SUPER, "samples": SAMPLES, "reachPct": REACH * 100, "overlappedFaces": overlapped, "missedTexels": [missed_first, missed_left], **({"farTexels": [[k, int(m.sum())] for k, m in rungs]} if rungs else {}), "behindTexels": [behind_first, behind_left], "steepPct": round(100 * float(steep.mean()), 3) if steep.size else 0.0, "seconds": round(time.time() - t0, 1), "passes": timings, **({"height": height} if height else {})}}))
