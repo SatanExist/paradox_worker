@@ -96,7 +96,7 @@ def main() -> int:
     ap.add_argument("--only", default="", help="run only cases whose name starts with this")
     ap.add_argument("--rig", action="store_true", help="also run auto_rig")
     a = ap.parse_args()
-    stored = json.loads(STORE.read_text()) if STORE.exists() else {}
+    stored = json.loads(STORE.read_text(encoding="utf-8")) if STORE.exists() else {}
     cases = [c for c in CASES + (RIG_CASES if a.rig else []) if c[0].startswith(a.only)]
     new, bad = dict(stored), 0
     for name, op, model, params in cases:
@@ -126,7 +126,7 @@ def main() -> int:
         new[name] = fp
     if a.update:
         STORE.parent.mkdir(parents=True, exist_ok=True)
-        STORE.write_text(json.dumps(new, indent=1, sort_keys=True) + "\n")
+        STORE.write_text(json.dumps(new, indent=1, sort_keys=True) + "\n", encoding="utf-8")
         print("stored", STORE)
         return 0
     if not stored:
