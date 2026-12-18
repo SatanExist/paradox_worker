@@ -262,8 +262,15 @@ bpy.ops.uv.select_all(action="SELECT")
 # smart_project spreads what it projects over the whole square: projected again on their own, the pump's
 # 104 overlapping faces (1.4% of its surface) came out as big as all the rest and took 43% of the texels.
 bpy.ops.uv.average_islands_scale()
+static_geometry = UNWRAP_ONLY and PARAMS.get("staticGeometry")
+# ADD uses the pre-pack UV scale. On the 4K controls two input texels left
+# islands touching, four kept a measured gap above two. Keep FRACTION on
+# uncalibrated sizes and the legacy path.
+pack_padding = {512: 1, 4096: 4}.get(BAKE) if static_geometry else None
 # Quarter turns only: turned any way, lettering ran across the texel grid (the pump 2.48% noticeable, 1.61 so).
-bpy.ops.uv.pack_islands(rotate=True, rotate_method="CARDINAL", scale=True, margin_method="FRACTION", margin=GAP / BAKE, shape_method="CONCAVE")
+bpy.ops.uv.pack_islands(rotate=True, rotate_method="CARDINAL", scale=True,
+                        margin_method="ADD" if pack_padding else "FRACTION",
+                        margin=(pack_padding or GAP) / BAKE, shape_method="CONCAVE")
 overlapped.append(overlapping())
 bpy.ops.object.mode_set(mode="OBJECT")
 # Each corner's normal leans towards its bigger faces, so long thin triangles don't bend the shading of the big ones
@@ -289,7 +296,6 @@ for o in low:
 TANGENTS = PARAMS.get("tangents") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools_node", "tangents.mjs")
 # Static geometry only. Blender can return a zero weighted normal on a valid fan.
 # Supply the same oriented normal to MikkTSpace, the baker and graft, before UV splitting.
-static_geometry = UNWRAP_ONLY and PARAMS.get("staticGeometry")
 repaired_normals = 0
 corner_normals, corner_tangents = [], []
 triangles_before = 0
