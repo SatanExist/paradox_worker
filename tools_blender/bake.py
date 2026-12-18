@@ -263,10 +263,10 @@ bpy.ops.uv.select_all(action="SELECT")
 # 104 overlapping faces (1.4% of its surface) came out as big as all the rest and took 43% of the texels.
 bpy.ops.uv.average_islands_scale()
 static_geometry = UNWRAP_ONLY and PARAMS.get("staticGeometry")
-# ADD uses the pre-pack UV scale. On the 4K controls two input texels left
-# islands touching, four kept a measured gap above two. Keep FRACTION on
-# uncalibrated sizes and the legacy path.
-pack_padding = {512: 1, 4096: 4}.get(BAKE) if static_geometry else None
+# ADD uses the pre-pack UV scale. These input margins were calibrated
+# per atlas size on Blender 4.5, not measured in final texels. Keep
+# FRACTION for the legacy path and nonstandard sizes.
+pack_padding = {512: 1, 1024: 2, 2048: 3, 4096: 4}.get(BAKE) if static_geometry else None
 # Quarter turns only: turned any way, lettering ran across the texel grid (the pump 2.48% noticeable, 1.61 so).
 bpy.ops.uv.pack_islands(rotate=True, rotate_method="CARDINAL", scale=True,
                         margin_method="ADD" if pack_padding else "FRACTION",
