@@ -659,7 +659,7 @@ async function main() {
   const rgba = native && P.rgba === true;
   const heavy = await heavyModel(highPath, { ...P, rgba });
   lap("heavy");
-  if (native && (normalOnly || !P.ao || heavy.bone)) throw new Error("expected static colour bake with AO");
+  if (native && (normalOnly === !!P.ao || heavy.bone)) throw new Error("invalid static bake mode");
   if (native && ![512, 1024, 2048, 4096].includes(size)) throw new Error("invalid static bake resolution");
   // For a single emissive map keep its factor in glTF, avoiding quantization of dim channels.
   const rawEmission = native && heavy.mats.length === 1 && !!heavy.mats[0].glowMap && heavy.mats[0].glow.some(x => x > 0);
@@ -709,7 +709,7 @@ async function main() {
   })));
   const sum = (k) => counts.reduce((s, c) => s + c[k], 0);
   lap("rays");
-  pad(maps, size, info.margin, normalOnly ? null : island);
+  pad(maps, size, info.margin, normalOnly && !native ? null : island);
   lap("margin");
   const sharp = (await import("sharp")).default;
   const names = Object.keys(maps).filter((k) => k !== "valid");

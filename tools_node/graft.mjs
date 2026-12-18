@@ -16,6 +16,7 @@ import sharp from "sharp";
 const [lowPath, bakeDir, outPath, mode, options] = process.argv.slice(2);
 const quick = mode === "quick";
 const native = process.env.PW_GAME_GEOMETRY === "1";
+const constant = native && mode === "constant" ? JSON.parse(options) : null;
 const rgba = native && mode === "rgba" ? JSON.parse(options) : null;
 const emission = native && mode === "emission" ? JSON.parse(options) : rgba?.factor ? rgba : null;
 const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
@@ -181,7 +182,7 @@ const specular = keptSpecular();
 // Only a normal map (the model had no textures): each part keeps its own material and gets the map.
 const normalOnly = !existsSync(join(bakeDir, "baseColor.png"));
 const normalMap = await texture("normal");
-const material = normalOnly
+let material = normalOnly
   ? null
   : doc.createMaterial("baked")
     .setBaseColorTexture(await texture("baseColor", true))
@@ -189,6 +190,18 @@ const material = normalOnly
     .setNormalTexture(normalMap)
     .setMetallicFactor(1)
     .setRoughnessFactor(1);
+if (constant) {
+  if (!normalOnly || ["occlusion", "emissive", "metallicRoughness"].some(k => existsSync(join(bakeDir, k + ".png"))))
+    throw new Error("unexpected colour maps for constant PBR");
+  material = doc.createMaterial("baked").setNormalTexture(normalMap)
+    .setBaseColorFactor(constant.baseColorFactor ?? [1, 1, 1, 1])
+    .setRoughnessFactor(constant.roughnessFactor ?? 1)
+    .setMetallicFactor(constant.metallicFactor ?? 1)
+    .setEmissiveFactor(constant.emissiveFactor ?? [0, 0, 0])
+    .setDoubleSided(constant.doubleSided)
+    .setAlphaMode(constant.alphaMode ?? "OPAQUE");
+  if (constant.alphaMode === "MASK") material.setAlphaCutoff(constant.alphaCutoff ?? 0.5);
+}
 // A model that gave off light of its own (Rodin's: all its colour is there) keeps its glow, baked too.
 if (rgba) {
   material.setAlphaMode(rgba.alphaMode).setBaseColorFactor(rgba.baseColorFactor).setDoubleSided(rgba.doubleSided);
@@ -263,11 +276,11 @@ for (const [meshIndex, mesh] of doc.getRoot().listMeshes().entries()) {
     prim.setAttribute("NORMAL", doc.createAccessor().setType("VEC3").setArray(Float32Array.from(normals)).setBuffer(buffer));
     prim.setAttribute("TEXCOORD_0", doc.createAccessor().setType("VEC2").setArray(Float32Array.from(uvs)).setBuffer(buffer));
     prim.setIndices(doc.createAccessor().setType("SCALAR").setArray(Uint32Array.from(indices)).setBuffer(buffer));
-    if (normalOnly) prim.setMaterial((prim.getMaterial() ?? doc.createMaterial("baked")).setNormalTexture(normalMap).setOcclusionTexture(occlusion));
+    if (!material) prim.setMaterial((prim.getMaterial() ?? doc.createMaterial("baked")).setNormalTexture(normalMap).setOcclusionTexture(occlusion));
     else prim.setMaterial(material);
   }
 }
-await doc.transform(rgba ? prune({ keepSolidTextures: true }) : prune());
+await doc.transform(rgba || constant ? prune({ keepSolidTextures: true }) : prune());
 // Tangents for the normal map, worked out the way Blender's bake did (MikkTSpace) on the very normals and UVs
 // above, so every viewer lays the relief the way it was baked instead of guessing its own (three.js guesses
 // from screen slopes); any tangents the cut came with are stale after the new UVs and get replaced. On 8

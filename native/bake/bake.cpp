@@ -188,7 +188,7 @@ struct Baker {
     Scene scene;
     int size,threads;
     double reach,far,aoFar;
-    bool backs;
+    bool backs,normalOnly=false;
     Floats pos,nor,uv,tang,colour,opacity,light;
     bool rgba;
     span<uint32_t> idx;
@@ -203,7 +203,9 @@ struct Baker {
         size=job["size"].integer(4096);
         threads=job["threads"].integer(16);
         reach=job["reach"].number(); far=job["far"].number(); aoFar=job["aoFar"].number();
-        check(reach>0 && aoFar>0 && napi_get_value_bool(job.env,job["backs"].v,&backs)==napi_ok,"invalid ray settings");
+        auto mode=job["normalOnly"];
+        check(mode.absent() || napi_get_value_bool(job.env,mode.v,&normalOnly)==napi_ok,"invalid normal mode");
+        check(reach>0 && (normalOnly ? aoFar==0 : aoFar>0) && napi_get_value_bool(job.env,job["backs"].v,&backs)==napi_ok,"invalid ray settings");
         pos=job["pos"].array<float>(); idx=job["index"].array<uint32_t>();
         size_t nv=pos.size()/3;
         light=job["light"].array<float>();
@@ -215,9 +217,9 @@ struct Baker {
         colour=job["colours"].array<float>(3*nv,true);
         owner=job["owner"].array<uint16_t>(nv,true);
         size_t pixels=size*size;
-        base=job["maps"]["baseColor"].array<uint8_t>();
+        base=job["maps"]["baseColor"].array<uint8_t>(0,normalOnly);
         rgba=base.size()==4*pixels;
-        check(rgba || base.size()==3*pixels,"invalid albedo buffer");
+        check(normalOnly ? base.empty() : (rgba || base.size()==3*pixels),"invalid albedo buffer");
         opacity=job["opacity"].array<float>(nv,true);
         Value materials=job["mats"];
         int count=materials["length"].integer(65536);
@@ -229,8 +231,8 @@ struct Baker {
         Value maps=job["maps"];
         valid=maps["valid"].array<uint8_t>(pixels);
         normal=maps["normal"].array<uint8_t>(3*pixels);
-        mr=maps["metallicRoughness"].array<uint8_t>(3*pixels);
-        ao=maps["occlusion"].array<uint8_t>(3*pixels);
+        mr=maps["metallicRoughness"].array<uint8_t>(3*pixels,normalOnly);
+        ao=maps["occlusion"].array<uint8_t>(3*pixels,normalOnly);
         emission=maps["emissive"].array<uint8_t>(3*pixels,true);
         for(const auto& m:mats) if(m.emission) {
             check(!uv.empty(),"missing emission UVs");
@@ -363,6 +365,7 @@ struct Baker {
             }
             normals=normals+tangent;
             ++got;
+            if(normalOnly) continue;
             visibility+=open(h,d,s,turn);
             count.aoRays+=per;
             auto& m=material(h);
@@ -391,6 +394,10 @@ struct Baker {
         if(!got) return;
         int i=(size-1-y)*size+x;
         valid[i]=1;
+        normal[3*i]=byte(normals.x/got*.5+.5);
+        normal[3*i+1]=byte(normals.y/got*.5+.5);
+        normal[3*i+2]=byte(normals.z/got*.5+.5);
+        if(normalOnly) return;
         auto write=[&](Bytes out,Vec col) {
             out[3*i]=gammaByte(col.x/got);
             out[3*i+1]=gammaByte(col.y/got);
@@ -404,9 +411,6 @@ struct Baker {
             base[4*i+3]=byte(coverage/got);
         } else write(base,colours);
         if(!emission.empty()) write(emission,glow);
-        normal[3*i]=byte(normals.x/got*.5+.5);
-        normal[3*i+1]=byte(normals.y/got*.5+.5);
-        normal[3*i+2]=byte(normals.z/got*.5+.5);
         mr[3*i+1]=byte(rough/got);
         mr[3*i+2]=byte(metal/got);
         fill_n(ao.data()+3*i,3,byte(visibility/(got*per)));

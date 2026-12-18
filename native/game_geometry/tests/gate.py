@@ -23,6 +23,13 @@ def check():
             for size in (512, 1024, 2048, 4096):
                 assert ops._geometry_enabled(path, dict(params, targetTris=budget, textureSize=size))
         mat = model["materials"][0]
+        with patch.dict(mat, dict(pbrMetallicRoughness={})), patch.dict(prim, dict(attributes={"POSITION": 0})):
+            assert ops._geometry_enabled(path, params)
+            with patch.dict(prim["attributes"], {"COLOR_0": 1}):
+                assert not ops._constant_pbr(prim, mat)
+            for slot in ("normalTexture", "emissiveTexture", "occlusionTexture"):
+                with patch.dict(mat, {slot: dict(index=0)}):
+                    assert not ops._geometry_enabled(path, params)
         for mode in ("MASK", "BLEND"):
             with patch.dict(mat, dict(alphaMode=mode, doubleSided=True)):
                 assert ops._geometry_enabled(path, dict(params, textureSize=512))
@@ -45,7 +52,7 @@ def check():
             (prim, dict(mode=5)), (model, dict(nodes=[dict(mesh=0)]*2)),
             (model["nodes"][0], dict(extensions={"EXT_mesh_gpu_instancing": {}})),
             (model["nodes"][0], dict(scale=[-1, 1, 1])),
-            (model["materials"][0], dict(pbrMetallicRoughness={})),
+            (prim, dict(attributes={"POSITION": 0})),
 
             (model["accessors"][0], dict(max=[3]*3)),
         ):

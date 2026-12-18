@@ -1158,6 +1158,13 @@ def _seen_faces_with(V, F, directions: int, pool, workers: int):
     return seen
 
 
+def _constant_pbr(prim, mat):
+    """Only material constants can bypass colour transfer. Vertex colours also vary."""
+    pbr = mat.get("pbrMetallicRoughness", {})
+    return ("COLOR_0" not in prim["attributes"] and not mat.get("extensions")
+            and not any(k.endswith("Texture") for d in (mat, pbr) for k in d))
+
+
 def _alpha_material(meta):
     """Only for the admitted single-primitive static geometry path."""
     prim = meta["meshes"][0]["primitives"][0]
@@ -1548,7 +1555,11 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
             both, heavy_both = _both_sides(light_copy, sheets=True), _both_sides(heavy_copy)
         gltf = _glb_json(in_path)
         alpha = _alpha_material(gltf) if geometry is not None else None
-        # A constant-colour part can have no texture and still needs its PBR factors.
+        constant = False
+        if geometry is not None:
+            prim = gltf["meshes"][0]["primitives"][0]
+            source = gltf["materials"][prim["material"]]
+            constant = _constant_pbr(prim, source)
         normal_only = geometry is None and not _has_colour(gltf)
         own = not height and _blender_bakes(_glb_json(heavy_both), normal_only) is None
         settings = {"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": normal_only,
@@ -1570,6 +1581,9 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
             raise RuntimeError("geometry requires full colour bake.mjs")
         commands = [[_geometry_blender() if geometry is not None else _blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--", *files, json.dumps(settings)]]
         if own:
+            if constant:
+                # The UV command above stays identical. Only trace the normal transfer.
+                settings.update(normalOnly=True, ao=0)
             commands.append([shutil.which("node") or "node", str(TOOLS_NODE / "bake.mjs"), files[0], files[2], json.dumps(settings)])
         started = time.monotonic()
         for i, command in enumerate(commands):
@@ -1598,14 +1612,20 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
         graft_args = ["quick"] if quick else []
         if geometry is not None:
             # game.mjs drops the old material with its UVs. Keep emission separate from albedo.
-            source = gltf["materials"][gltf["meshes"][0]["primitives"][0]["material"]]
             options = dict(doubleSided=source.get("doubleSided", False))
             if "emissiveTexture" in source and any(source.get("emissiveFactor", [])):
                 if not info.get("rawEmission"):
                     raise RuntimeError("missing native emission pass")
                 options["factor"] = source["emissiveFactor"]
                 graft_args = ["emission", json.dumps(options)]
-            if alpha:
+            if constant:
+                if not info.get("normalOnly") or info.get("aoRays") != 0:
+                    raise RuntimeError("expected only normal transfer for constant PBR")
+                pbr = source.get("pbrMetallicRoughness", {})
+                options.update({k: pbr[k] for k in ("baseColorFactor", "roughnessFactor", "metallicFactor") if k in pbr})
+                options.update({k: source[k] for k in ("emissiveFactor", "alphaMode", "alphaCutoff") if k in source})
+                graft_args = ["constant", json.dumps(options)]
+            elif alpha:
                 pbr = source.get("pbrMetallicRoughness", {})
                 options.update(alphaMode=alpha["alphaMode"], alphaCutoff=source.get("alphaCutoff", .5),
                                baseColorFactor=pbr.get("baseColorFactor", [1, 1, 1, 1]))
@@ -2006,9 +2026,10 @@ def _geometry_skip(path: Path, params: dict, multi=None) -> str | None:
     alpha = mat.get("alphaMode", "OPAQUE")
     if alpha not in ("OPAQUE", "BLEND", "MASK"):
         return "alpha_invalid"
-    if "TEXCOORD_0" not in prim["attributes"]:
+    constant = _constant_pbr(prim, mat)
+    if not constant and "TEXCOORD_0" not in prim["attributes"]:
         return "missing_uv0"
-    if alpha == "OPAQUE" and not _has_colour(meta):
+    if not constant and alpha == "OPAQUE" and not _has_colour(meta):
         return "no_colour"
     if reason := _blender_bakes(meta, False):
         # Extension names from the upload are not telemetry labels.
@@ -2020,7 +2041,7 @@ def _geometry_skip(path: Path, params: dict, multi=None) -> str | None:
         if slot is not None and (not isinstance(slot, dict) or type(slot.get("index")) is not int
                                  or not 0 <= slot["index"] < len(meta.get("textures", []))):
             return "texture_index"
-    if alpha == "OPAQUE" and base is None and not (glow is not None and any(mat.get("emissiveFactor", []))):
+    if not constant and alpha == "OPAQUE" and base is None and not (glow is not None and any(mat.get("emissiveFactor", []))):
         return "no_active_colour_map"
     return None
 
