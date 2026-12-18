@@ -33,6 +33,10 @@ COPY native/bake/bake.cpp /bake/
 RUN g++ -std=c++20 -O2 -Wall -Wextra -pthread -fno-fast-math -ffp-contract=off -fPIC -shared \
     -I/usr/local/include/node /bake/bake.cpp -lembree4 -o /bake/bake.node
 
+COPY native/visibility/seen.cpp /visibility/
+RUN g++ -std=c++20 -O2 -Wall -Wextra -pthread -fno-fast-math -ffp-contract=off -fPIC -shared \
+    /visibility/seen.cpp -lembree4 -o /visibility/seen.so
+
 FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -60,7 +64,6 @@ RUN python native/game_geometry/tests/adapter.py && /opt/blender/blender -b --fa
 COPY studio_bridge/game_geometry.py /app/studio_bridge/game_geometry.py
 COPY studio_bridge/__init__.py /app/studio_bridge/__init__.py
 COPY studio_bridge/mesh_repair.py /app/studio_bridge/mesh_repair.py
-COPY studio_bridge/tools_ops.py /app/studio_bridge/tools_ops.py
 COPY studio_bridge/print_remesh.py /app/studio_bridge/print_remesh.py
 COPY studio_bridge/print_solid.py /app/studio_bridge/print_solid.py
 COPY studio_bridge/r2_public.py /app/studio_bridge/r2_public.py
@@ -75,6 +78,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends libembree4-4 &&
 COPY --from=baker /bake/bake.node /app/native/bake/
 COPY native/bake/test.cjs /app/native/bake/
 RUN node native/bake/test.cjs
+COPY studio_bridge/tools_ops.py /app/studio_bridge/tools_ops.py
+COPY --from=baker /visibility/seen.so /app/native/visibility/
+COPY native/visibility/test.py /app/native/visibility/
+RUN PYTHONPATH=/app python native/visibility/test.py
 
 RUN PYTHONPATH=/app python native/game_geometry/tests/gate.py && \
     python -c "import trimesh, pymeshlab, runpod, coacd, igl, igl.copyleft.cgal, igl.embree, skimage.measure, CGAL.CGAL_Alpha_wrap_3, manifold3d, studio_bridge.print_remesh, studio_bridge.print_solid, studio_bridge.game_collision, studio_bridge.game_cover, studio_bridge.game_godot, studio_bridge.game_lod, studio_bridge.game_look, studio_bridge.game_steps, studio_bridge.game_turn; from studio_bridge.tools_ops import OPERATIONS; print('tools ok', sorted(OPERATIONS))" && \

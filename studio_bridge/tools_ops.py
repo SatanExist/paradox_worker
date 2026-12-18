@@ -1035,6 +1035,39 @@ def _rays_seen(asked):
     return todo[ok]
 
 
+def _native_seen_faces(V, F, directions: int, *, compact=True):
+    """Static pilot only. One read-only Embree scene shared by all casting threads."""
+    import ctypes as ct
+    import numpy as np
+
+    if not len(F):
+        return np.empty(0, dtype=bool)
+    vertices = np.require(V, dtype=np.float64, requirements=["C", "A"])
+    faces = np.require(F, dtype=np.int64, requirements=["C", "A"])
+    views = np.ascontiguousarray(_sphere(directions), dtype=np.float64)
+    if any(a.ndim != 2 or a.shape[1] != 3 for a in (vertices, faces, views)):
+        raise ValueError("visibility expects three coordinates or indices per row")
+    out = np.empty(len(faces), dtype=bool)
+    span = float(np.linalg.norm(vertices.max(0) - vertices.min(0)))
+    threads = min(16, len(os.sched_getaffinity(0)))  # same CPU budget as the static bake
+    path = Path(__file__).resolve().parents[1] / "native/visibility/seen.so"
+    try:
+        cast = ct.CDLL(str(path)).seen_faces
+    except (OSError, AttributeError) as exc:
+        raise RuntimeError(f"cannot load native visibility: {exc}") from exc
+    triples = np.ctypeslib.ndpointer(np.float64, ndim=2, flags="C_CONTIGUOUS,ALIGNED")
+    indices = np.ctypeslib.ndpointer(np.int64, ndim=2, flags="C_CONTIGUOUS,ALIGNED")
+    mask = np.ctypeslib.ndpointer(np.bool_, ndim=1, flags="C_CONTIGUOUS,WRITEABLE")
+    cast.argtypes = [triples, ct.c_size_t, indices, ct.c_size_t, triples, ct.c_size_t,
+                     ct.c_double, ct.c_int, ct.c_bool, mask, ct.POINTER(ct.c_char), ct.c_size_t]
+    cast.restype = ct.c_int
+    error = ct.create_string_buffer(512)
+    if cast(vertices, len(vertices), faces, len(faces), views, len(views), span, threads,
+            compact, out, error, len(error)):
+        raise RuntimeError(error.value.decode(errors="replace"))
+    return out
+
+
 def _seen_faces(V, F, directions: int):
     """Which faces a ray from far off meets first at their centre, from one of `directions` directions on
     their front side (faces turned inwards were turned back before: _mended)."""
@@ -1124,7 +1157,7 @@ def _seen_faces_with(V, F, directions: int, pool, workers: int):
     return seen
 
 
-def _hidden(in_path: Path, original=None, also: tuple[int, ...] = ()) -> dict[str, Any] | None:
+def _hidden(in_path: Path, original=None, also: tuple[int, ...] = (), *, native_visibility=False) -> dict[str, Any] | None:
     """What of the original no one sees, worked out once per job: the points (model space) whose every face
     is hidden, written for game.mjs to leave out triangles with all three corners on them, and which faces
     of `original` (`_shaded`) stay. `also`: faces (numbered as `_shaded` numbers them) found showing through
@@ -1146,8 +1179,9 @@ def _hidden(in_path: Path, original=None, also: tuple[int, ...] = ()) -> dict[st
             spot = spot.reshape(-1)
             first = np.zeros(spot.max() + 1, np.int64)
             first[spot[::-1]] = np.arange(len(spot))[::-1]
+            cast = _native_seen_faces if native_visibility else _seen_faces
             cache.update(
-                seen=_seen_faces(V, F, HIDDEN_DIRECTIONS_HUGE if len(F) > HIDDEN_HUGE_TRIS else HIDDEN_DIRECTIONS),
+                seen=cast(V, F, HIDDEN_DIRECTIONS_HUGE if len(F) > HIDDEN_HUGE_TRIS else HIDDEN_DIRECTIONS),
                 corners=spot[F],
                 spots=np.asarray(V[first], np.float32),
                 touches=sparse.csr_matrix((np.ones(F.size, np.float32), (np.repeat(np.arange(len(F)), 3), spot[F].reshape(-1))), shape=(len(F), spot.max() + 1)),
@@ -2150,7 +2184,7 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any], *, geometr
     from concurrent.futures import ThreadPoolExecutor
 
     original = _shaded(in_path)
-    found = _hidden(in_path, original)
+    found = _hidden(in_path, original, native_visibility=geometry)
     if found:
         job["dropFile"] = found["file"]
     if _triangles_in_file(in_path) > OVERLAP_MAX_TRIS:

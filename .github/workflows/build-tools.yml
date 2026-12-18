@@ -7,6 +7,7 @@ on:
       - "Dockerfile.tools"
       - "native/game_geometry/**"
       - "native/bake/**"
+      - "native/visibility/**"
       - "studio_bridge/game_geometry.py"
       - "tools_blender/bake.py"
       - "worker_tools.py"
