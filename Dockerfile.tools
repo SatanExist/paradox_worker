@@ -24,7 +24,7 @@ FROM node:20-slim AS tools_node
 WORKDIR /app/tools_node
 COPY tools_node/package.json tools_node/package-lock.json ./
 RUN npm ci --omit=dev
-COPY tools_node/bake.mjs tools_node/decode.mjs tools_node/simplify.mjs tools_node/game.mjs tools_node/graft.mjs tools_node/pairs.mjs tools_node/lod.mjs tools_node/pose.mjs tools_node/repair.mjs tools_node/stats.mjs tools_node/tangents.mjs ./
+COPY tools_node/bake.mjs tools_node/decode.mjs tools_node/simplify.mjs tools_node/game.mjs tools_node/game_multi.mjs tools_node/graft.mjs tools_node/pairs.mjs tools_node/lod.mjs tools_node/pose.mjs tools_node/repair.mjs tools_node/stats.mjs tools_node/tangents.mjs ./
 
 FROM native AS baker
 RUN apt-get update && apt-get install -y --no-install-recommends libembree-dev && rm -rf /var/lib/apt/lists/*
@@ -61,6 +61,7 @@ COPY --from=native /build/tests/adapter.py /build/tests/gate.py /app/native/game
 COPY --from=blender /opt/blender /opt/blender
 COPY tools_blender/bake.py /app/tools_blender/bake.py
 RUN python native/game_geometry/tests/adapter.py && /opt/blender/blender -b --factory-startup --version
+COPY studio_bridge/game_multi.py /app/studio_bridge/
 COPY studio_bridge/game_geometry.py /app/studio_bridge/game_geometry.py
 COPY studio_bridge/__init__.py /app/studio_bridge/__init__.py
 COPY studio_bridge/mesh_repair.py /app/studio_bridge/mesh_repair.py

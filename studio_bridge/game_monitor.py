@@ -128,7 +128,7 @@ def run(guard, source, output, params):
         event["admission"] = first.get("admission", "fallback")
         event["fallback"] = len(attempts) > 1 or first.get("admission") == "fallback"
         event.setdefault("reason", first.get("reason") or first.get("error"))
-        event["route"] = "legacy" if event["fallback"] else first.get("route")
+        event["route"] = "legacy" if event["fallback"] else first.get("assembledRoute", first.get("route"))
         event["peakRssMiB"] = max((a["peakRssMiB"] for a in attempts), default=0)
         event["totalSec"] = round(time.monotonic() - start, 4)
         try:

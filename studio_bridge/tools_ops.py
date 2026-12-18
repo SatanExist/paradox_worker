@@ -1548,7 +1548,8 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
             both, heavy_both = _both_sides(light_copy, sheets=True), _both_sides(heavy_copy)
         gltf = _glb_json(in_path)
         alpha = _alpha_material(gltf) if geometry is not None else None
-        normal_only = alpha is None and not _has_colour(gltf)
+        # A constant-colour part can have no texture and still needs its PBR factors.
+        normal_only = geometry is None and not _has_colour(gltf)
         own = not height and _blender_bakes(_glb_json(heavy_both), normal_only) is None
         settings = {"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": normal_only,
                     **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}),
@@ -1953,7 +1954,7 @@ def _search(in_path: Path, texture_size: int, ok_pct: float, purpose_name: str, 
 BOTH_UNDER_TRIS = 100_000
 
 
-def _geometry_skip(path: Path, params: dict) -> str | None:
+def _geometry_skip(path: Path, params: dict, multi=None) -> str | None:
     budget, size = params.get("targetTris", 20000), params.get("textureSize", 2048)
     if params.get("bake") is not True:
         return "bake_disabled"
@@ -1969,6 +1970,14 @@ def _geometry_skip(path: Path, params: dict) -> str | None:
         return "skin"
     if meta.get("animations"):
         return "animation"
+    from studio_bridge import game_multi
+    if meta.get("meshes") and game_multi.multiple(meta):
+        parts = game_multi.plan(meta, budget)
+        if isinstance(parts, str):
+            return parts
+        if multi is not None:
+            multi.extend(parts)
+        return None
     if len(meta.get("meshes", [])) != 1:
         return "mesh_count"
     prims = meta["meshes"][0]["primitives"]
@@ -2016,10 +2025,10 @@ def _geometry_skip(path: Path, params: dict) -> str | None:
     return None
 
 
-def _geometry_enabled(path: Path, params: dict) -> bool:
+def _geometry_enabled(path: Path, params: dict, multi=None) -> bool:
     if os.getenv("PW_GAME_GEOMETRY") != "1":
         return False
-    if reason := _geometry_skip(path, params):
+    if reason := _geometry_skip(path, params, multi):
         monitor.stage("legacy", admission="fallback", reason=reason, route="legacy")
         return False
     return True
@@ -2034,7 +2043,15 @@ def _best_of(in_path: Path, out_path: Path, params: dict[str, Any], *, allow_geo
     if not params.get("bake"):
         return _game_prep(in_path, out_path, plain)
     triangles = _triangles_in_file(in_path)
-    geometry = allow_geometry and _geometry_enabled(in_path, params)
+    parts = []
+    geometry = allow_geometry and _geometry_enabled(in_path, params, parts)
+    if geometry and parts:
+        from studio_bridge import game_multi
+        outcome = game_multi.run(in_path, out_path, params, parts)
+        if isinstance(outcome, dict):
+            return outcome
+        monitor.stage("legacy", admission="fallback", reason=outcome, route="legacy")
+        geometry = False
     if geometry and triangles <= params.get("targetTris", 20000):
         monitor.stage("legacy", admission="fallback", reason="already_within_budget", route="legacy")
         geometry = False
@@ -2503,30 +2520,7 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any], *, geometr
         report["extraFiles"] = {**(report.get("extraFiles") or {}), "height.png": height.pop("path")}
         after["height"] = height
 
-    # How it looks next to the original from six fixed views, and the picture of it for the page.
-    from studio_bridge.game_look import compare as look
-
-    fd, preview_name = tempfile.mkstemp(suffix=".png")
-    os.close(fd)
-    try:
-        purpose_name, purpose = _purpose(params)
-        after["look"] = {**look(in_path, out_path, result["shift"], Path(preview_name), res=int(params.get("lookRes") or purpose["res"])), "purpose": purpose_name}
-        report["extraFiles"] = {**(report.get("extraFiles") or {}), "preview.png": preview_name}
-        if not params.get("maxErrorPct"):
-            if after["look"]["noticeablePct"] > purpose["bakeOkPct" if job.get("forBake") else "okPct"]:
-                steps.append(
-                    f"looks noticeably different from the original ({after['look']['noticeablePct']:g}% of the picture): "
-                    "the auto budget picks the fewest triangles that don't"
-                )
-            # The asked budget, not the count: a 20k cut can land a few triangles short of 20000.
-            elif _crumpled(after["targetTris"], after["look"], purpose, bool(job.get("forBake"))):
-                steps.append(f"looks crumpled: creases the original hasn't on {after['look']['creasePct']:g}% of it, light "
-                             f"{after['look']['lightPct']:g}% off; baking or more triangles smooth it")
-            elif after["targetTris"] < (floor := purpose["bakeFloor" if job.get("forBake") else "floor"]) < result["before"]["triangles"]:
-                steps.append(f"under {floor // 1000}k triangles detailed models tend to look crumpled at this size")
-    except Exception as exc:  # a report extra: never worth failing the tool for
-        Path(preview_name).unlink(missing_ok=True)
-        steps.append(f"look not measured: {str(exc)[:120]}")
+    _game_preview(in_path, out_path, params, report, job.get("forBake"))
     try:
         if params.get("closeCheck") and job.get("forBake"):
             from studio_bridge.game_look import close_up
@@ -2552,6 +2546,34 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any], *, geometr
     except Exception as exc:  # as above
         steps.append(f"spikes not measured: {str(exc)[:120]}")
     return report
+
+
+def _game_preview(in_path, out_path, params, report, baking):
+    after, steps = report["after"], report["steps"]
+    # How it looks next to the original from six fixed views, and the picture of it for the page.
+    from studio_bridge.game_look import compare as look
+
+    fd, preview_name = tempfile.mkstemp(suffix=".png")
+    os.close(fd)
+    try:
+        purpose_name, purpose = _purpose(params)
+        after["look"] = {**look(in_path, out_path, report["shift"], Path(preview_name), res=int(params.get("lookRes") or purpose["res"])), "purpose": purpose_name}
+        report["extraFiles"] = {**(report.get("extraFiles") or {}), "preview.png": preview_name}
+        if not params.get("maxErrorPct"):
+            if after["look"]["noticeablePct"] > purpose["bakeOkPct" if baking else "okPct"]:
+                steps.append(
+                    f"looks noticeably different from the original ({after['look']['noticeablePct']:g}% of the picture): "
+                    "the auto budget picks the fewest triangles that don't"
+                )
+            # The asked budget, not the count: a 20k cut can land a few triangles short of 20000.
+            elif _crumpled(after["targetTris"], after["look"], purpose, bool(baking)):
+                steps.append(f"looks crumpled: creases the original hasn't on {after['look']['creasePct']:g}% of it, light "
+                             f"{after['look']['lightPct']:g}% off; baking or more triangles smooth it")
+            elif after["targetTris"] < (floor := purpose["bakeFloor" if baking else "floor"]) < report["before"]["triangles"]:
+                steps.append(f"under {floor // 1000}k triangles detailed models tend to look crumpled at this size")
+    except Exception as exc:  # a report extra: never worth failing the tool for
+        Path(preview_name).unlink(missing_ok=True)
+        steps.append(f"look not measured: {str(exc)[:120]}")
 
 
 TOOLS_RIG = Path(__file__).resolve().parents[1] / "tools_rig"
@@ -2731,6 +2753,10 @@ def _guarded(operation: str, in_path: Path, out_path: Path, params: dict[str, An
                 if (attempt.current in ("visibility", "filter") and not attempt.retry
                         and attempt.fields.get("admission") != "fallback" and time.monotonic() - attempt.since > 600):
                     raise TimeoutError("game stage timed out")
+                if (attempt.fields.get("primitiveCount") and attempt.fields.get("admission") != "fallback"
+                        and time.monotonic() - attempt.started > BAKE_LIMIT_S):
+                    attempt.fields["failure"] = "multi_primitive_timeout"
+                    raise TimeoutError("combined geometry job timed out")
                 proc.join(0.1)
             else:
                 time.sleep(0.5)

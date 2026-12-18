@@ -46,7 +46,7 @@ def check():
             (model["nodes"][0], dict(extensions={"EXT_mesh_gpu_instancing": {}})),
             (model["nodes"][0], dict(scale=[-1, 1, 1])),
             (model["materials"][0], dict(pbrMetallicRoughness={})),
-            (model["meshes"][0], dict(primitives=[prim, prim])),
+
             (model["accessors"][0], dict(max=[3]*3)),
         ):
             with patch.dict(item, changes):
@@ -66,5 +66,30 @@ def check():
     print("static bake gate passed")
 
 
+def multi():
+    import numpy as np
+    from studio_bridge.game_multi import plan, shared, collides, closed
+    meshes = [dict(primitives=[dict(attributes={"POSITION": i}, material=0) for i in range(3)])]
+    model = dict(meshes=meshes, nodes=[dict(mesh=0)], scenes=[{}], materials=[{}],
+                 accessors=[dict(componentType=5126, count=n*3, min=[-1]*3, max=[1]*3)
+                            for n in (1000, 3000, 24)])
+    assert [p["target"] for p in plan(model, 2024)] == [500, 1500, 24]
+    assert plan(model, 1023) == "multi_primitive_min_budget"
+
+    def triangle(v):
+        return np.array(v, "f"), np.array([[0, 1, 2]]), True
+
+    a = triangle([[0,0,0], [1,0,0], [0,1,0]])
+    b = triangle([[.2,.2,-1], [.2,.2,1], [.3,.3,1]])
+    assert not shared([a, b]) and collides([a, b])
+    assert shared([a, a])
+    x = np.array([[0,0,0], [1,0,0], [0,1,0], [0,0,1], [0,0,0]], "f")
+    f = np.array([[0,2,1], [0,1,3], [4,3,2], [1,2,3]])
+    assert closed(x, f) and not closed(x, f[:-1])
+    assert not collides([a, triangle([[1,1,0], [1,.5,0], [.5,1,0]])])
+    print("multi-primitive budget, seams and exact cross-part contact passed")
+
+
 if __name__ == "__main__":
     check()
+    multi()
