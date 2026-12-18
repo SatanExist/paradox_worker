@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 
+from game_monitor import stage, failure
+
 import igl
 import numpy as np
 
@@ -62,8 +64,13 @@ def write_mesh(path, x, f):
 
 def execute(name, *args):
     exe = BIN/(name + (".exe" if os.name == "nt" else ""))
-    proc = subprocess.run([exe, *args], timeout=540, text=True, capture_output=True)
+    try:
+        proc = subprocess.run([exe, *args], timeout=540, text=True, capture_output=True)
+    except subprocess.TimeoutExpired:
+        failure("timeout")
+        raise
     if proc.returncode:
+        failure(f"{name}_exit_{proc.returncode}")
         raise RuntimeError(f"{name} exited {proc.returncode}: {proc.stderr[-300:]}")
     return proc.stdout.split()
 
@@ -76,6 +83,7 @@ def simplify(x, f, locked, budget):
         (locked.astype("u1")*2).tofile(fp)
     stats = execute("core", "core.in", "core.out", "--parallel")
     if stats[0] != "target_reached":
+        failure("budget_blocked")
         raise ValueError("core blocked above budget")
 
 
@@ -97,6 +105,7 @@ def reduce_shell(budget):
 def run(budget):
     if not 500 <= budget <= 200_000:
         raise ValueError("invalid triangle budget")
+    stage("exp040")
     start = time.monotonic()
     x, f, origin = prepare()
     locked = np.bincount(origin)[origin] > 1
@@ -105,10 +114,12 @@ def run(budget):
     owner[locked] = owner[locked][first][groups.ravel()]
     write_mesh("input.bin", x, f)
     owner.tofile("copies.bin")
+    stage("router")
     prepared = time.monotonic()
     info = dict(item.split("=") for item in execute("route", BIN/"views.txt"))
     route = info["route"]
     info = {k: (v if k == "route" else int(v)) for k, v in info.items()}
+    stage("core", route=route)
     routed = time.monotonic()
     if route == "A":
         simplify(x, f, locked, budget)
@@ -140,6 +151,7 @@ def run(budget):
         if fp.read(1):
             raise ValueError("trailing data")
     write_mesh("mesh.bin", y, g)
+    stage("geometry")
     info.update(targetTris=budget, prepareSec=prepared-start, routeSec=routed-prepared, coreSec=time.monotonic()-routed,
                 sha256=hashlib.sha256(Path(output).read_bytes()).hexdigest())
     # Optional test-only artifacts, selected by the local operator, never by job params.

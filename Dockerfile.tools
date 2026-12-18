@@ -79,7 +79,7 @@ COPY --from=baker /bake/bake.node /app/native/bake/
 COPY native/bake/test.cjs /app/native/bake/
 RUN node native/bake/test.cjs
 COPY studio_bridge/print_slicer.py /app/studio_bridge/print_slicer.py
-COPY studio_bridge/tools_ops.py /app/studio_bridge/tools_ops.py
+COPY studio_bridge/tools_ops.py studio_bridge/game_monitor.py /app/studio_bridge/
 COPY --from=baker /visibility/seen.so /app/native/visibility/
 COPY native/visibility/test.py /app/native/visibility/
 RUN PYTHONPATH=/app python native/visibility/test.py

@@ -9,6 +9,7 @@ on:
       - "native/bake/**"
       - "native/visibility/**"
       - "studio_bridge/game_geometry.py"
+      - "studio_bridge/game_monitor.py"
       - "tools_blender/bake.py"
       - "worker_tools.py"
       - "studio_bridge/tools_ops.py"

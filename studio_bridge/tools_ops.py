@@ -40,6 +40,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from studio_bridge import game_monitor as monitor
 from studio_bridge.mesh_repair import load_glb_mesh, mesh_stats
 
 
@@ -1180,8 +1181,11 @@ def _hidden(in_path: Path, original=None, also: tuple[int, ...] = (), *, native_
             first = np.zeros(spot.max() + 1, np.int64)
             first[spot[::-1]] = np.arange(len(spot))[::-1]
             cast = _native_seen_faces if native_visibility else _seen_faces
+            monitor.stage("visibility")
+            seen = cast(V, F, HIDDEN_DIRECTIONS_HUGE if len(F) > HIDDEN_HUGE_TRIS else HIDDEN_DIRECTIONS)
+            monitor.stage("hidden")
             cache.update(
-                seen=cast(V, F, HIDDEN_DIRECTIONS_HUGE if len(F) > HIDDEN_HUGE_TRIS else HIDDEN_DIRECTIONS),
+                seen=seen,
                 corners=spot[F],
                 spots=np.asarray(V[first], np.float32),
                 touches=sparse.csr_matrix((np.ones(F.size, np.float32), (np.repeat(np.arange(len(F)), 3), spot[F].reshape(-1))), shape=(len(F), spot.max() + 1)),
@@ -1381,10 +1385,12 @@ def _game_mjs(in_path: Path, out_path: Path, job: dict[str, Any]) -> dict[str, A
         # The Python bridge and its native children must stop with Node, even on timeout.
         with tempfile.TemporaryDirectory(prefix="geometry-") as work:
             env = {**os.environ, "PW_GAME_WORK": work, "PW_GAME_PYTHON": sys.executable}
+            monitor.stage("geometry")
             done = _run_tree(cmd, None, 600, env)
     else:
         done = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if done.returncode != 0:
+        monitor.failure(f"exit_{done.returncode}")
         raise RuntimeError(f"could not prepare the model: {done.stderr.strip()[-300:]}")
     # The result is the last line; anything a library printed before it is not ours to parse.
     lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
@@ -1553,6 +1559,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
             commands.append([shutil.which("node") or "node", str(TOOLS_NODE / "bake.mjs"), files[0], files[2], json.dumps(settings)])
         started = time.monotonic()
         for i, command in enumerate(commands):
+            monitor.stage("uv" if i == 0 else "bake")
             stage_start = time.monotonic()
             try:  # the whole tree: Blender's own node helpers go with it
                 done = _run_tree(command, None, max(1, BAKE_LIMIT_S - (time.monotonic() - started)), None)
@@ -1560,6 +1567,8 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
                 raise RuntimeError(f"could not bake the textures in {BAKE_LIMIT_S // 60} minutes") from None
             lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
             if done.returncode != 0 or not lines:
+                if geometry is not None:
+                    monitor.failure(f"exit_{done.returncode}" if done.returncode else "missing_report")
                 if geometry is None:
                     raise RuntimeError(f"could not bake the textures: {(done.stderr or done.stdout).strip()[-300:]}")
                 raise RuntimeError(f"could not bake the textures ({Path(command[0]).name}, exit {done.returncode}): "
@@ -1581,6 +1590,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
                     raise RuntimeError("missing native emission pass")
                 graft_args = ["emission", json.dumps(dict(factor=source["emissiveFactor"],
                                                           doubleSided=source.get("doubleSided", False)))]
+        monitor.stage("graft")
         grafted = subprocess.run(
             [shutil.which("node") or "node", str(TOOLS_NODE / "graft.mjs"), str(out_path), str(work), str(baked), *graft_args],
             capture_output=True,
@@ -1588,6 +1598,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
             timeout=600,
         )
         if grafted.returncode != 0:
+            monitor.failure(f"exit_{grafted.returncode}")
             raise RuntimeError(f"could not put the baked textures on the model: {grafted.stderr.strip()[-300:]}")
         if geometry is not None:
             geometry["graftSec"] = time.monotonic() - stage_start
@@ -1595,6 +1606,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
             if (info.get("by") != "bake.mjs" or info.get("size") != size
                     or not 0 < count <= geometry["targetTris"] or count != _triangles_in_file(out_path)):
                 raise RuntimeError("unexpected texture size or triangle count after graft")
+        monitor.stage("finalize")
         shutil.copyfile(baked, out_path)
         lines = [line for line in grafted.stdout.splitlines() if line.startswith("{")]
         if lines:
@@ -1922,44 +1934,76 @@ def _search(in_path: Path, texture_size: int, ok_pct: float, purpose_name: str, 
 BOTH_UNDER_TRIS = 100_000
 
 
-def _geometry_enabled(path: Path, params: dict) -> bool:
-    """Pilot only. The operator flag is never read from a job."""
+def _geometry_skip(path: Path, params: dict) -> str | None:
     budget, size = params.get("targetTris", 20000), params.get("textureSize", 2048)
-    if (os.getenv("PW_GAME_GEOMETRY") != "1" or params.get("bake") is not True
-            or type(budget) is not int or not 500 <= budget <= 200_000
-            or type(size) is not int or size not in (1024, 2048, 4096)
-            or any(params.get(k) for k in ("autoBudget", "height", "maxErrorPct", "regularize", "lods",
-                                           "impostor", "godot", "moving"))):
-        return False
+    if params.get("bake") is not True:
+        return "bake_disabled"
+    if type(budget) is not int or not 500 <= budget <= 200_000:
+        return "triangle_budget"
+    if type(size) is not int or size not in (1024, 2048, 4096):
+        return "texture_size"
+    for key in ("autoBudget", "height", "maxErrorPct", "regularize", "lods", "impostor", "godot", "moving"):
+        if params.get(key):
+            return key
     meta = _glb_json(path)
-    if (meta.get("animations") or meta.get("skins") or len(meta.get("meshes", [])) != 1
-            or not _has_colour(meta) or _blender_bakes(meta, False)):
-        return False
+    if meta.get("skins"):
+        return "skin"
+    if meta.get("animations"):
+        return "animation"
+    if len(meta.get("meshes", [])) != 1:
+        return "mesh_count"
     prims = meta["meshes"][0]["primitives"]
     nodes = [n for n in meta.get("nodes", []) if "mesh" in n]
-    if len(nodes) != 1 or len(prims) != 1 or prims[0].get("targets") or "skin" in nodes[0]:
-        return False
+    if len(prims) != 1:
+        return "primitive_count"
+    if len(nodes) != 1:
+        return "mesh_node_count"
     prim = prims[0]
-    # No reflected frames, quantized positions or inputs outside the native coordinate domain.
-    if len(meta.get("scenes", [])) != 1 or any("matrix" in n or min(n.get("scale", [1])) <= 0
-                                               for n in meta["nodes"]):
-        return False
+    if "skin" in nodes[0] or "JOINTS_0" in prim["attributes"]:
+        return "skin"
+    if prim.get("targets"):
+        return "morph_targets"
+    if len(meta.get("scenes", [])) != 1:
+        return "scene_count"
+    if any("matrix" in n or min(n.get("scale", [1])) <= 0 for n in meta["nodes"]):
+        return "matrix_or_nonpositive_scale"
     pos = meta["accessors"][prim["attributes"]["POSITION"]]
-    if (pos["componentType"] != 5126 or "min" not in pos or "max" not in pos
-            or sum(max(abs(a), abs(b))**2 for a, b in zip(pos["min"], pos["max"])) > 4):
-        return False
-    if "material" not in prim or "JOINTS_0" in prim["attributes"]:
-        return False
+    if pos["componentType"] != 5126 or "min" not in pos or "max" not in pos:
+        return "position_format"
+    if sum(max(abs(a), abs(b))**2 for a, b in zip(pos["min"], pos["max"])) > 4:
+        return "coordinate_domain"
+    if "material" not in prim:
+        return "no_material"
     mat = meta["materials"][prim["material"]]
+    alpha = mat.get("alphaMode", "OPAQUE")
+    if alpha != "OPAQUE":
+        return "alpha_" + (alpha if alpha in ("BLEND", "MASK") else "invalid")
+    if "TEXCOORD_0" not in prim["attributes"]:
+        return "missing_uv0"
+    if not _has_colour(meta):
+        return "no_colour"
+    if reason := _blender_bakes(meta, False):
+        # Extension names from the upload are not telemetry labels.
+        return reason if reason in ("strips, fans, lines or points", "instances", "a texture format",
+                                    "a second set of UVs or a texture transform") else "material_extension"
     base = mat.get("pbrMetallicRoughness", {}).get("baseColorTexture")
     glow = mat.get("emissiveTexture")
     for slot in (base, glow):
         if slot is not None and (not isinstance(slot, dict) or type(slot.get("index")) is not int
                                  or not 0 <= slot["index"] < len(meta.get("textures", []))):
-            return False
-    return (mat.get("alphaMode", "OPAQUE") == "OPAQUE"
-            and (base is not None or (glow is not None and any(mat.get("emissiveFactor", []))))
-            and "TEXCOORD_0" in prim["attributes"])
+            return "texture_index"
+    if base is None and not (glow is not None and any(mat.get("emissiveFactor", []))):
+        return "no_active_colour_map"
+    return None
+
+
+def _geometry_enabled(path: Path, params: dict) -> bool:
+    if os.getenv("PW_GAME_GEOMETRY") != "1":
+        return False
+    if reason := _geometry_skip(path, params):
+        monitor.stage("legacy", admission="fallback", reason=reason, route="legacy")
+        return False
+    return True
 
 
 def _best_of(in_path: Path, out_path: Path, params: dict[str, Any], *, allow_geometry=False) -> dict[str, Any]:
@@ -1971,9 +2015,15 @@ def _best_of(in_path: Path, out_path: Path, params: dict[str, Any], *, allow_geo
     if not params.get("bake"):
         return _game_prep(in_path, out_path, plain)
     triangles = _triangles_in_file(in_path)
-    geometry = allow_geometry and _geometry_enabled(in_path, params) and triangles > params.get("targetTris", 20000)
-    if geometry and not _geometry_blender():
-        raise RuntimeError("geometry requires Blender")
+    geometry = allow_geometry and _geometry_enabled(in_path, params)
+    if geometry and triangles <= params.get("targetTris", 20000):
+        monitor.stage("legacy", admission="fallback", reason="already_within_budget", route="legacy")
+        geometry = False
+    if geometry:
+        monitor.stage("setup", admission="passed")
+        if not _geometry_blender():
+            monitor.stage("uv", failure="blender_unavailable")
+            raise RuntimeError("geometry requires Blender")
     why_not = ("no Blender here" if not geometry and not _blender()
                else "nothing was cut" if triangles <= int(params.get("targetTris") or 20000)
                else None)
@@ -2103,7 +2153,12 @@ def _mended(in_path: Path) -> dict[str, Any] | None:
 
 def _game_prep_job(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str, Any]:
     if not params.get("autoBudget"):
+        if os.getenv("PW_GAME_GEOMETRY") == "1":
+            monitor.stage("filter")
+            if not params.get("bake"):
+                monitor.stage("legacy", admission="fallback", reason="bake_disabled", route="legacy")
         return _best_of(in_path, out_path, params, allow_geometry=True)
+    monitor.stage("legacy", admission="fallback", reason="autoBudget", route="legacy")
     purpose_name, purpose = _purpose(params)
     ok_pct = float(params.get("maxNoticeablePct") or purpose["okPct"])
     texture_size = int(params.get("textureSize") or 2048)
@@ -2215,8 +2270,10 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any], *, geometr
             cutting = pool.submit(_game_mjs, in_path, out_path, job)
             reference = _Reference(original)
             result = cutting.result()
-    if geometry and (not result.get("geometry") or not result["budgetReached"]):
-        raise RuntimeError("geometry not applied or over budget")
+    if geometry:
+        if not result.get("geometry") or not result["budgetReached"]:
+            raise RuntimeError("geometry not applied or over budget")
+        monitor.stage("deviation")
     to_budget = "maxErrorPct" not in job and not geometry
     deviation, lost = reference.compare(out_path, result["shift"], find_lost=to_budget)
     steps = list(result["steps"])
@@ -2486,6 +2543,14 @@ MAX_RIG_TRIES = 3
 def _run_tree(cmd, cwd, timeout, env):
     """subprocess.run, but a timeout stops the whole process tree: autorig.py starts its own Blender server, and a
     server left behind would hold the port and stop the next job (autorig.py refuses a server it did not start)."""
+    # For an isolated native attempt keep all descendants in the supervised
+    # group. The parent kills that group even if the Python child segfaults.
+    if os.name == "posix" and os.getenv(monitor.TRACE) and os.getenv("PW_GAME_GEOMETRY") == "1":
+        try:
+            return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            monitor.failure("timeout")
+            raise
     posix = os.name == "posix"
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             start_new_session=posix,
@@ -2599,20 +2664,31 @@ def _kill_tree(pid: int) -> None:
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
 
 
-def _child(operation: str, in_path: str, out_path: str, params: dict[str, Any], result: str) -> None:
+def _child(operation: str, in_path: str, out_path: str, params: dict[str, Any], result: str,
+           trace=None, retry=False) -> None:
     """Runs in its own process: the tool, and its report as JSON for the parent; a refusal or failure goes back
     the same way, so the user reads the tool's own reason."""
     if os.name == "posix":
         os.setsid()  # its own group: _kill_tree takes its Blender, node and pools with it
+    if trace:
+        os.environ[monitor.TRACE] = trace
+        tempfile.tempdir = os.environ["TMPDIR"] = str(Path(trace).parent)
+        if retry:
+            os.environ.pop("PW_GAME_GEOMETRY", None)
+            monitor.stage("legacy", route="legacy")
     try:
         report = OPERATIONS[operation](Path(in_path), Path(out_path), params)
-    except (ValueError, RuntimeError) as exc:
+    except Exception as exc:
+        if not isinstance(exc, (ValueError, RuntimeError)) and not trace:
+            raise
+        if trace:
+            monitor.failure("timeout" if isinstance(exc, subprocess.TimeoutExpired) else type(exc).__name__)
         Path(result).write_text(json.dumps({"failed": type(exc).__name__, "reason": str(exc)}), encoding="utf-8")
         return
     Path(result).write_text(json.dumps(report), encoding="utf-8")
 
 
-def _guarded(operation: str, in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str, Any]:
+def _guarded(operation: str, in_path: Path, out_path: Path, params: dict[str, Any], *, attempt=None) -> dict[str, Any]:
     """The tool in a child process, its memory looked at every half second: past TOOLS_MEMORY_GB it is stopped
     and MemoryLimitError raised, so the worker lives on instead of the container's limit killing it mid-job."""
     import multiprocessing
@@ -2621,7 +2697,8 @@ def _guarded(operation: str, in_path: Path, out_path: Path, params: dict[str, An
     limit = TOOLS_MEMORY_GB * 2**30
     result = out_path.with_suffix(".report.json")
     proc = multiprocessing.get_context("spawn").Process(
-        target=_child, args=(operation, str(in_path), str(out_path), params, str(result))
+        target=_child, args=(operation, str(in_path), str(out_path), params, str(result)),
+        kwargs={"trace": str(attempt.path), "retry": attempt.retry} if attempt else {}
     )  # not a daemon: game_prep starts its own pool of processes
     proc.start()
     peak = 0
@@ -2630,9 +2707,18 @@ def _guarded(operation: str, in_path: Path, out_path: Path, params: dict[str, An
             peak = max(peak, _rss(proc.pid))
             if peak > limit:
                 raise MemoryLimitError(f"needed more than {TOOLS_MEMORY_GB:g} GB")
-            time.sleep(0.5)
+            if attempt:
+                attempt.update()
+                if (attempt.current in ("visibility", "filter") and not attempt.retry
+                        and attempt.fields.get("admission") != "fallback" and time.monotonic() - attempt.since > 600):
+                    raise TimeoutError("game stage timed out")
+                proc.join(0.1)
+            else:
+                time.sleep(0.5)
         proc.join()
         if proc.exitcode != 0 or not result.is_file():
+            if attempt:
+                attempt.fields["failure"] = f"child_exit_{proc.exitcode}"
             raise RuntimeError(f"the tool stopped unexpectedly (exit {proc.exitcode})")
         report = json.loads(result.read_text(encoding="utf-8"))
         if "failed" in report:
@@ -2640,8 +2726,14 @@ def _guarded(operation: str, in_path: Path, out_path: Path, params: dict[str, An
         report.setdefault("timings", {})["peakGb"] = round(peak / 2**30, 2)
         return report
     finally:
+        if attempt:
+            attempt.peak = peak
+            if os.name == "posix" and sys.exc_info()[0] is not None:
+                _kill_tree(proc.pid)
         if proc.is_alive():  # stopped for memory, or this process was interrupted
             _kill_tree(proc.pid)
+            if attempt and os.name == "posix" and proc.is_alive():
+                proc.kill()  # may still be starting, before setsid()
             proc.join()
         result.unlink(missing_ok=True)
 
@@ -2660,7 +2752,10 @@ def run_operation(operation: str, in_path: Path, params: dict[str, Any]) -> tupl
         report = fn(in_path, out_path, params)
     elif operation == "game_prep":
         try:
-            report = _guarded(operation, in_path, out_path, params)
+            if os.getenv("PW_GAME_GEOMETRY") == "1":
+                report = monitor.run(_guarded, in_path, out_path, params)
+            else:
+                report = _guarded(operation, in_path, out_path, params)
         except MemoryLimitError as exc:
             raise MemoryLimitError(f"This model is too heavy for the game tool (it {exc}). Try a version with fewer triangles.") from None
     else:
