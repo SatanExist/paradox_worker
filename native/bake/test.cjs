@@ -24,4 +24,13 @@ assert(maps.occlusion.every(v => v===Math.round(open*255/32)));
 for (const [map,expected] of [[maps.normal,[128,128,255]], [maps.baseColor,[255,0,0]], [maps.metallicRoughness,[0,255,128]]])
   assert(map.every((v,i) => v===expected[i%3]));
 assert.throws(() => bake({...job,index:new Uint32Array([9,0,1])}),/vertex index/);
+const glowMap = { data: Uint8Array.of(255,128,64), w:1, h:1, wrapS:10497, wrapT:10497 };
+const emissive = { ...job, mats:[{...job.mats[0], factor:[0,0,0], glow:[1,1,1], glowMap}],
+  uvs:new Float32Array(18), maps:{...maps, emissive:rgb()} };
+bake(emissive);
+assert(emissive.maps.baseColor.every(v => v===0));
+assert(emissive.maps.emissive.every((v,i) => v===[255,128,64][i%3]));
+assert.throws(() => bake({...emissive,uvs:null}),/emission UVs/);
+assert.throws(() => bake({...emissive,maps}),/emission output/);
+console.log("Emission on black, UVs and output passed");
 console.log("Embree static bake: closest hit, falloff, samples, maps and bounds passed");

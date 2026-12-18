@@ -19,7 +19,20 @@ def check():
         read.assert_not_called()
         os.environ["PW_GAME_GEOMETRY"] = "1"
         assert ops._geometry_enabled(path, params)
-        for option in (dict(bake=False), dict(targetTris=15000), dict(textureSize=2048),
+        for budget in (500, 10000, 15001, 200000):
+            for size in (1024, 2048, 4096):
+                assert ops._geometry_enabled(path, dict(params, targetTris=budget, textureSize=size))
+        mat = model["materials"][0]
+        with patch.dict(mat, dict(pbrMetallicRoughness=dict(baseColorFactor=[0, 0, 0, 1]),
+                                  emissiveTexture=dict(index=0), emissiveFactor=[1, .25, 0])):
+            assert ops._geometry_enabled(path, params)
+            for changes in (dict(emissiveFactor=[0]*3), dict(emissiveTexture=dict(index=1)),
+                            dict(emissiveTexture=dict(index=0, texCoord=1)), dict(alphaMode="MASK")):
+                with patch.dict(mat, changes):
+                    assert not ops._geometry_enabled(path, params)
+        for option in (dict(bake=False), dict(targetTris=499), dict(targetTris=200001),
+                       dict(targetTris=15000.5), dict(targetTris=True), dict(textureSize="2048"),
+                       dict(textureSize=512), dict(textureSize=8192),
                        dict(autoBudget=True), dict(maxErrorPct=.1), dict(height=True), dict(lods=True)):
             assert not ops._geometry_enabled(path, {**params, **option})
         for item, changes in (
@@ -34,7 +47,8 @@ def check():
         ):
             with patch.dict(item, changes):
                 assert not ops._geometry_enabled(path, params), changes
-        with (patch.object(ops, "_triangles_in_file", return_value=20001),
+        params = dict(params, targetTris=10000, textureSize=2048)
+        with (patch.object(ops, "_triangles_in_file", return_value=10001),
               patch.object(ops, "_geometry_blender", return_value="blender"),
               patch.object(ops, "_game_prep", side_effect=RuntimeError("blocked")) as cut):
             try:

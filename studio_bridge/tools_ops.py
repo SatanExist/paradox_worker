@@ -1572,8 +1572,17 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
         if own:
             info["seconds"] = round(time.monotonic() - started, 1)  # with the unwrap
         stage_start = time.monotonic()
+        graft_args = ["quick"] if quick else []
+        if geometry is not None:
+            # game.mjs drops the old material with its UVs. Keep emission separate from albedo.
+            source = gltf["materials"][gltf["meshes"][0]["primitives"][0]["material"]]
+            if "emissiveTexture" in source and any(source.get("emissiveFactor", [])):
+                if not info.get("rawEmission"):
+                    raise RuntimeError("missing native emission pass")
+                graft_args = ["emission", json.dumps(dict(factor=source["emissiveFactor"],
+                                                          doubleSided=source.get("doubleSided", False)))]
         grafted = subprocess.run(
-            [shutil.which("node") or "node", str(TOOLS_NODE / "graft.mjs"), str(out_path), str(work), str(baked), *(["quick"] if quick else [])],
+            [shutil.which("node") or "node", str(TOOLS_NODE / "graft.mjs"), str(out_path), str(work), str(baked), *graft_args],
             capture_output=True,
             text=True,
             timeout=600,
@@ -1584,7 +1593,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
             geometry["graftSec"] = time.monotonic() - stage_start
             count = _triangles_in_file(baked)
             if (info.get("by") != "bake.mjs" or info.get("size") != size
-                    or not 0 < count <= 20000 or count != _triangles_in_file(out_path)):
+                    or not 0 < count <= geometry["targetTris"] or count != _triangles_in_file(out_path)):
                 raise RuntimeError("unexpected texture size or triangle count after graft")
         shutil.copyfile(baked, out_path)
         lines = [line for line in grafted.stdout.splitlines() if line.startswith("{")]
@@ -1915,8 +1924,10 @@ BOTH_UNDER_TRIS = 100_000
 
 def _geometry_enabled(path: Path, params: dict) -> bool:
     """Pilot only. The operator flag is never read from a job."""
-    if (os.getenv("PW_GAME_GEOMETRY") != "1" or not params.get("bake")
-            or params.get("targetTris") != 20000 or params.get("textureSize") != 4096
+    budget, size = params.get("targetTris", 20000), params.get("textureSize", 2048)
+    if (os.getenv("PW_GAME_GEOMETRY") != "1" or params.get("bake") is not True
+            or type(budget) is not int or not 500 <= budget <= 200_000
+            or type(size) is not int or size not in (1024, 2048, 4096)
             or any(params.get(k) for k in ("autoBudget", "height", "maxErrorPct", "regularize", "lods",
                                            "impostor", "godot", "moving"))):
         return False
@@ -1940,8 +1951,14 @@ def _geometry_enabled(path: Path, params: dict) -> bool:
     if "material" not in prim or "JOINTS_0" in prim["attributes"]:
         return False
     mat = meta["materials"][prim["material"]]
+    base = mat.get("pbrMetallicRoughness", {}).get("baseColorTexture")
+    glow = mat.get("emissiveTexture")
+    for slot in (base, glow):
+        if slot is not None and (not isinstance(slot, dict) or type(slot.get("index")) is not int
+                                 or not 0 <= slot["index"] < len(meta.get("textures", []))):
+            return False
     return (mat.get("alphaMode", "OPAQUE") == "OPAQUE"
-            and "baseColorTexture" in mat.get("pbrMetallicRoughness", {})
+            and (base is not None or (glow is not None and any(mat.get("emissiveFactor", []))))
             and "TEXCOORD_0" in prim["attributes"])
 
 
@@ -1954,7 +1971,7 @@ def _best_of(in_path: Path, out_path: Path, params: dict[str, Any], *, allow_geo
     if not params.get("bake"):
         return _game_prep(in_path, out_path, plain)
     triangles = _triangles_in_file(in_path)
-    geometry = allow_geometry and triangles > 20000 and _geometry_enabled(in_path, params)
+    geometry = allow_geometry and _geometry_enabled(in_path, params) and triangles > params.get("targetTris", 20000)
     if geometry and not _geometry_blender():
         raise RuntimeError("geometry requires Blender")
     why_not = ("no Blender here" if not geometry and not _blender()

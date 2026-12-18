@@ -215,6 +215,11 @@ struct Baker {
         mr=maps["metallicRoughness"].array<uint8_t>(3*pixels);
         ao=maps["occlusion"].array<uint8_t>(3*pixels);
         emission=maps["emissive"].array<uint8_t>(3*pixels,true);
+        for(const auto& m:mats) if(m.emission) {
+            check(!uv.empty(),"missing emission UVs");
+            if(m.glow.x>0 || m.glow.y>0 || m.glow.z>0)
+                check(!emission.empty(),"missing emission output");
+        }
         for(auto buf:{light,pos,nor,uv,tang,colour})
             for(float v:buf) check(isfinite(v),"non-finite bake input");
         for(size_t i=0;i<lut.size();i++) {

@@ -5,13 +5,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 
 import igl
 import numpy as np
 
 BIN = Path(__file__).resolve().parents[1] / "native/game_geometry/bin"
-LIMIT = 20_000
 
 
 def inspect(x, f):
@@ -68,7 +68,35 @@ def execute(name, *args):
     return proc.stdout.split()
 
 
-def run():
+def simplify(x, f, locked, budget):
+    with open("core.in", "wb") as fp:
+        np.array([44, len(x), len(f), budget, 0], "<u4").tofile(fp)
+        x.tofile(fp)
+        f.tofile(fp)
+        (locked.astype("u1")*2).tofile(fp)
+    stats = execute("core", "core.in", "core.out", "--parallel")
+    if stats[0] != "target_reached":
+        raise ValueError("core blocked above budget")
+
+
+def reduce_shell(budget):
+    # wrap qem has a fixed target. Its CLI and core use the same Mesh.run and binary XYZ/face layout.
+    with open("shell.bin", "rb") as fp:
+        n, m = map(int, np.fromfile(fp, "<u4", 2))
+        x = np.fromfile(fp, "<f4", n*3).reshape(n, 3)
+        f = np.fromfile(fp, "<u4", m*3).reshape(m, 3)
+    simplify(x, f, np.zeros(n, dtype=bool), budget)
+    with open("core.out", "rb") as fp:
+        n, m = map(int, np.fromfile(fp, "<u4", 2))
+        y = np.fromfile(fp, "<f4", n*3).reshape(n, 3)
+        g = np.fromfile(fp, "<u4", m*3).reshape(m, 3)
+    # Projection reads only the compact mesh, without the direct path's provenance.
+    write_mesh("qem.bin", y, g)
+
+
+def run(budget):
+    if not 500 <= budget <= 200_000:
+        raise ValueError("invalid triangle budget")
     start = time.monotonic()
     x, f, origin = prepare()
     locked = np.bincount(origin)[origin] > 1
@@ -83,24 +111,20 @@ def run():
     info = {k: (v if k == "route" else int(v)) for k, v in info.items()}
     routed = time.monotonic()
     if route == "A":
-        with open("core.in", "wb") as fp:
-            np.array([44, len(x), len(f), LIMIT, 0], "<u4").tofile(fp)
-            x.tofile(fp)
-            f.tofile(fp)
-            (locked.astype("u1")*2).tofile(fp)
-        stats = execute("core", "core.in", "core.out", "--parallel")
-        if stats[0] != "target_reached":
-            raise ValueError("core blocked above budget")
+        simplify(x, f, locked, budget)
         output = "core.out"
     elif route == "B":
         for step in ("udf", "dualmc", "qem", "project"):
-            execute("wrap", step)
+            if step == "qem" and budget != 20_000:
+                reduce_shell(budget)
+            else:
+                execute("wrap", step)
         output = "final.bin"
     else:
         raise ValueError("invalid route")
     with open(output, "rb") as fp:
         n, m = map(int, np.fromfile(fp, "<u4", 2))
-        if not (0 < m <= LIMIT and 0 < n <= m*3):
+        if not (0 < m <= budget and 0 < n <= m*3):
             raise ValueError("invalid native output size")
         y = np.fromfile(fp, "<f4", n*3).reshape(n, 3)
         g = np.fromfile(fp, "<u4", m*3).reshape(m, 3)
@@ -116,7 +140,7 @@ def run():
         if fp.read(1):
             raise ValueError("trailing data")
     write_mesh("mesh.bin", y, g)
-    info.update(prepareSec=prepared-start, routeSec=routed-prepared, coreSec=time.monotonic()-routed,
+    info.update(targetTris=budget, prepareSec=prepared-start, routeSec=routed-prepared, coreSec=time.monotonic()-routed,
                 sha256=hashlib.sha256(Path(output).read_bytes()).hexdigest())
     # Optional test-only artifacts, selected by the local operator, never by job params.
     if dest := os.environ.get("PW_GEOMETRY_AUDIT_DIR"):
@@ -126,4 +150,4 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    run(int(sys.argv[1]))

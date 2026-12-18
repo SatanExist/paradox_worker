@@ -629,7 +629,9 @@ let seamsLoosened = false;
 protectSkinCuts(prims);
 let geometry;
 if (params.geometry) {
-  if (!params.forBake || targetTris !== 20000 || prims.length !== 1 || prims[0].draws !== 1 || keep || maxError) {
+  if (process.env.PW_GAME_GEOMETRY !== "1" || !params.forBake || !Number.isInteger(params.targetTris)
+      || targetTris < 500 || targetTris > 200000 || ![1024, 2048, 4096].includes(params.textureSize)
+      || prims.length !== 1 || prims[0].draws !== 1 || keep || maxError) {
     throw new Error("unexpected geometry job");
   }
   const { prim, positions, indices } = prims[0];
@@ -637,7 +639,7 @@ if (params.geometry) {
   const bridge = fileURLToPath(new URL("../studio_bridge/game_geometry.py", import.meta.url));
   writeFileSync(join(cwd, "positions.bin"), positions);
   writeFileSync(join(cwd, "indices.bin"), Uint32Array.from(indices));
-  const run = spawnSync(process.env.PW_GAME_PYTHON, [bridge], { cwd, encoding: "utf8" });
+  const run = spawnSync(process.env.PW_GAME_PYTHON, [bridge, String(targetTris)], { cwd, encoding: "utf8" });
   if (run.error) throw run.error;
   if (run.status !== 0) throw new Error(run.stderr.trim().slice(-300));
   geometry = JSON.parse(run.stdout);

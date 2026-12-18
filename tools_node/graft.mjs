@@ -13,7 +13,9 @@ import { generateTangents } from "mikktspace";
 import { MeshoptEncoder } from "meshoptimizer";
 import sharp from "sharp";
 
-const [lowPath, bakeDir, outPath, quick] = process.argv.slice(2);
+const [lowPath, bakeDir, outPath, mode, options] = process.argv.slice(2);
+const quick = mode === "quick";
+const emission = mode === "emission" && process.env.PW_GAME_GEOMETRY === "1" ? JSON.parse(options) : null;
 const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
 const doc = await io.read(lowPath);
 doc.setLogger(new Logger(Logger.Verbosity.ERROR));
@@ -180,7 +182,11 @@ const material = normalOnly
     .setMetallicFactor(1)
     .setRoughnessFactor(1);
 // A model that gave off light of its own (Rodin's: all its colour is there) keeps its glow, baked too.
-if (material && existsSync(join(bakeDir, "emissive.png"))) material.setEmissiveTexture(await texture("emissive", true)).setEmissiveFactor([1, 1, 1]);
+if (emission && (!material || !existsSync(join(bakeDir, "emissive.png")))) throw new Error("missing emissive map");
+if (material && existsSync(join(bakeDir, "emissive.png"))) {
+  material.setEmissiveTexture(await texture("emissive", true)).setEmissiveFactor(emission?.factor ?? [1, 1, 1]);
+  if (emission) material.setDoubleSided(emission.doubleSided);
+}
 if (material && specular) material.setExtension("KHR_materials_specular", specular);
 // Ambient occlusion (bake.mjs, P.ao): a texture of its own, one grey channel (glTF reads its red), not in the
 // metal/roughness one's free red: that one is a JPEG, and a channel more there moves the other two's numbers.

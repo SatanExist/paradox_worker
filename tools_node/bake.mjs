@@ -633,6 +633,10 @@ async function main() {
   // staticGeometry is set only by the worker's gated forBake path.
   const native = P.staticGeometry === true && process.env.PW_GAME_GEOMETRY === "1";
   if (native && (normalOnly || !P.ao || heavy.bone)) throw new Error("expected static colour bake with AO");
+  if (native && ![1024, 2048, 4096].includes(size)) throw new Error("invalid static bake resolution");
+  // For a single emissive map keep its factor in glTF, avoiding quantization of dim channels.
+  const rawEmission = native && heavy.mats.length === 1 && !!heavy.mats[0].glowMap && heavy.mats[0].glow.some(x => x > 0);
+  if (rawEmission) heavy.mats[0].glow = [1, 1, 1];
   const bvh = native ? null : new MeshBVH(geometry(heavy), { useSharedArrayBuffer: true, maxLeafTris: 4 }); // sorts heavy.index
   lap("tree");
   heavy.tang = await tangents(heavy);
@@ -689,7 +693,7 @@ async function main() {
     size, normalOnly, by: "bake.mjs", raysPerTexel: SUB * SUB, rays: sum("rays"), threads, reachPct: info.reach * 100, overlappedFaces: info.overlapped,
     missedTexels: [sum("missed"), sum("missedLeft")], behindTexels: [sum("behind"), sum("behindLeft")],
     steepPct: +((100 * sum("steep")) / (size * size)).toFixed(3), seconds: +((Date.now() - t0) / 1000).toFixed(1),
-    ...(native && { engine: "embree4" }), glow: !!maps.emissive, ao: P.ao || 0, aoRays: sum("aoRays"), passes,
+    ...(native && { engine: "embree4", rawEmission }), glow: !!maps.emissive, ao: P.ao || 0, aoRays: sum("aoRays"), passes,
   } }));
 }
 
