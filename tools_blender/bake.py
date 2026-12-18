@@ -262,15 +262,170 @@ bpy.ops.uv.select_all(action="SELECT")
 # smart_project spreads what it projects over the whole square: projected again on their own, the pump's
 # 104 overlapping faces (1.4% of its surface) came out as big as all the rest and took 43% of the texels.
 bpy.ops.uv.average_islands_scale()
+
+
+def uv_islands(vertices, before, packed):
+    """Faces belong together only along an edge continuous before AND after packing.
+    Reconstructing from the result alone could hide two islands packed edge to edge.
+    """
+    parent = list(range(len(packed) // 3))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    edges = {}
+    corners = zip(vertices, before, packed)
+    for i in range(len(parent)):
+        a, b, c = next(corners), next(corners), next(corners)
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u[0] < v[0] else (v, u)
+            other = edges.setdefault(key, i)
+            if other != i:
+                parent[root(i)] = root(other)
+    return np.fromiter(map(root, range(len(parent))), dtype=np.int32)
+
+
+def uv_candidates(tri, labels, limit):
+    """Self-query a binary hierarchy of UV boxes. Morton order only affects pruning."""
+    lo, hi = tri.min(axis=1), tri.max(axis=1)
+    bits = np.arange(10, dtype=np.int32)
+    spread = (((np.arange(1024)[:, None] >> bits) & 1) << (2 * bits)).sum(axis=1)
+    x, y = np.clip((lo + hi) * (512 / BAKE), 0, 1023).astype(int).T
+    order = np.argsort(spread[x] + 2 * spread[y])
+    # At every level the last unpaired box has just one child.
+    levels = [(lo[order], hi[order])]
+    while len(levels[-1][0]) > 1:
+        left, right = levels[-1]
+        starts = np.arange(0, len(left), 2)
+        levels.append((np.minimum.reduceat(left, starts), np.maximum.reduceat(right, starts)))
+
+    def descend(i, j, level):
+        left, right = levels[level]
+        valid = (i <= j) & (j < len(left))
+        i, j = i[valid], j[valid]
+        keep = ((left[i] <= right[j] + limit) & (left[j] <= right[i] + limit)).all(axis=1)
+        i, j = i[keep], j[keep]
+        if level == 0:
+            a, b = order[i], order[j]
+            different = labels[a] != labels[b]
+            yield a[different], b[different]
+            return
+        # Bound temporary storage even for many superimposed boxes.
+        for start in range(0, len(i), 8192):
+            a, b = 2 * i[start:start + 8192], 2 * j[start:start + 8192]
+            yield from descend(np.concatenate((a, a, a + 1, a + 1)),
+                               np.concatenate((b, b + 1, b, b + 1)), level - 1)
+
+    yield from descend(np.array([0]), np.array([0]), len(levels) - 1)
+
+
+def uv_gap(tri, labels, limit):
+    """Return min(actual distance, limit) in texels, including containment and contact."""
+    def cross(a, b):
+        return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+    def edge_tests(a, b):
+        # For CCW triangles a separating edge has all three opposite corners outside.
+        edge = (np.roll(a, -1, axis=1) - a)[:, :, None]
+        delta = b[:, None] - a[:, :, None]
+        side = cross(edge, delta)
+        separated = (side < 0).all(axis=2).any(axis=1)
+        length2 = (edge * edge).sum(axis=-1)
+        t = ((edge * delta).sum(axis=-1) / np.maximum(length2, 1e-100)).clip(0, 1)
+        offset = delta - edge * t[..., None]
+        return separated, (offset * offset).sum(axis=-1).min()
+
+    reverse = cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]) < 0
+    tri[reverse] = tri[reverse, ::-1]
+    gap2 = limit ** 2
+    for i, j in uv_candidates(tri, labels, limit):
+        if not len(i):
+            continue
+        a, b = tri[i], tri[j]
+        ab, d = edge_tests(a, b)
+        ba, e = edge_tests(b, a)
+        if not (ab | ba).all():
+            return 0.0
+        gap2 = min(gap2, d, e)
+    return math.sqrt(gap2)
+
+
+def pack_static(padding, target):
+    """Keep the original unwrap and retry only a failed atlas, never a scaled result."""
+    start = time.perf_counter()
+    layers = []
+    vertices = []
+    offset = 0
+    for obj in low:
+        mesh = bmesh.from_edit_mesh(obj.data)
+        mesh.verts.index_update()
+        layer = mesh.loops.layers.uv.active
+        loops = [loop for face in mesh.faces for loop in face.loops]
+        layers.append((obj, loops, layer))
+        vertices.extend(offset + loop.vert.index for loop in loops)
+        offset += len(mesh.verts)
+
+    def coordinates():
+        return [loop[layer].uv[:] for _, loops, layer in layers for loop in loops]
+
+    def area(t):
+        ab, ac = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+        return np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]).sum()
+
+    original = coordinates()
+    initial_area = area(np.asarray(original).reshape(-1, 3, 2))
+    if not initial_area > 0:
+        raise RuntimeError("empty UV atlas")
+    history = []
+    # Allow for rounding V to float32 again when graft writes 1 - V.
+    limit = target + BAKE * float(np.finfo(np.float32).eps)
+    for attempt, method in enumerate(("ADD", "ADD", "ADD", "FRACTION")):
+        if attempt:
+            source = iter(original)
+            for obj, loops, layer in layers:
+                for loop in loops:
+                    loop[layer].uv = next(source)
+                bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        if method == "FRACTION":
+            padding = target
+        packed_at = time.perf_counter()
+        if 'FINISHED' not in bpy.ops.uv.pack_islands(
+                rotate=True, rotate_method="CARDINAL", scale=True, margin_method=method,
+                margin=float(padding / BAKE), shape_method="CONCAVE"):
+            raise RuntimeError("UV packing cancelled")
+        check_at = time.perf_counter()
+        packed = coordinates()
+        tri = np.asarray(packed).reshape(-1, 3, 2)
+        if not np.isfinite(tri).all() or tri.min() < 0 or tri.max() > 1:
+            raise RuntimeError("packed UVs outside the atlas")
+        scale = math.sqrt(area(tri) / initial_area)
+        if not scale > 0:
+            raise RuntimeError("collapsed UV atlas")
+        labels = uv_islands(vertices, original, packed)
+        gap = uv_gap(tri * BAKE, labels, limit)
+        end = time.perf_counter()
+        history.append(dict(method=method, padding=float(padding), scale=scale,
+                            gapCappedPx=gap, packSec=check_at - packed_at,
+                            checkSec=(packed_at - start) + (end - check_at)))
+        if gap >= limit:
+            return history
+        # Two margins separate a pair. Compensate for the measured common scale.
+        padding += (limit - gap) / (2 * scale)
+        start = end
+    raise RuntimeError(f"unsafe UV atlas after FRACTION: {gap:.6f} px < {limit:.6f} px")
+
+
 static_geometry = UNWRAP_ONLY and PARAMS.get("staticGeometry")
-# ADD uses the pre-pack UV scale. These input margins were calibrated
-# per atlas size on Blender 4.5, not measured in final texels. Keep
-# FRACTION for the legacy path and nonstandard sizes.
-pack_padding = {512: 1, 1024: 2, 2048: 3, 4096: 4}.get(BAKE) if static_geometry else None
-# Quarter turns only: turned any way, lettering ran across the texel grid (the pump 2.48% noticeable, 1.61 so).
-bpy.ops.uv.pack_islands(rotate=True, rotate_method="CARDINAL", scale=True,
-                        margin_method="ADD" if pack_padding else "FRACTION",
-                        margin=(pack_padding or GAP) / BAKE, shape_method="CONCAVE")
+# Quarter turns only: turned any way, lettering ran across the texel grid.
+if static_geometry:
+    # First ADD margin in pre-pack texels, then required clearance in final texels.
+    uv_packing = pack_static(*{512: (1, 1), 1024: (2, 1.5), 2048: (3, 2), 4096: (4, 2)}[BAKE])
+else:
+    bpy.ops.uv.pack_islands(rotate=True, rotate_method="CARDINAL", scale=True,
+                            margin_method="FRACTION", margin=GAP / BAKE, shape_method="CONCAVE")
 overlapped.append(overlapping())
 bpy.ops.object.mode_set(mode="OBJECT")
 # Each corner's normal leans towards its bigger faces, so long thin triangles don't bend the shading of the big ones
@@ -402,7 +557,7 @@ if UNWRAP_ONLY:
     with open(os.path.join(OUT, "light.json"), "w") as fh:
         json.dump({"margin": MARGIN, "reach": REACH, "overlapped": overlapped}, fh)
     print(json.dumps({"unwrap": {"seconds": round(time.time() - t0, 1),
-                                 **({"repairedNormals": repaired_normals} if static_geometry else {})}}))
+                                 **({"repairedNormals": repaired_normals, "uvPacking": uv_packing} if static_geometry else {})}}))
     sys.exit(0)
 
 
