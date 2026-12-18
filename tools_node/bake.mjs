@@ -630,7 +630,10 @@ async function main() {
   const info = JSON.parse(readFileSync(path.join(dir, "light.json"), "utf8"));
   const heavy = await heavyModel(highPath, P);
   lap("heavy");
-  const bvh = new MeshBVH(geometry(heavy), { useSharedArrayBuffer: true, maxLeafTris: 4 }); // sorts heavy.index
+  // staticGeometry is set only by the worker's gated forBake path.
+  const native = P.staticGeometry === true && process.env.PW_GAME_GEOMETRY === "1";
+  if (native && (normalOnly || !P.ao || heavy.bone)) throw new Error("expected static colour bake with AO");
+  const bvh = native ? null : new MeshBVH(geometry(heavy), { useSharedArrayBuffer: true, maxLeafTris: 4 }); // sorts heavy.index
   lap("tree");
   heavy.tang = await tangents(heavy);
   lap("tangents");
@@ -662,10 +665,12 @@ async function main() {
   }
   if (P.ao) maps.occlusion = shared(Uint8Array, size * size * 3);
   const job = { ...heavy, light, size, reach: info.reach * heavy.extent, backs: !!P.backs, normalOnly, maps, tri, inside, far: (P.far ?? 0) * heavy.extent,
-    bvh: MeshBVH.serialize(bvh, { cloneBuffers: false }), ao: !!P.ao, aoFar: (P.ao || 0) * heavy.diagonal };
+    bvh: native ? null : MeshBVH.serialize(bvh, { cloneBuffers: false }), ao: !!P.ao, aoFar: (P.ao || 0) * heavy.diagonal };
   const next = shared(Int32Array, 1);
   const threads = P.threads ?? Math.min(os.availableParallelism(), 16);
-  const counts = await Promise.all(Array.from({ length: threads }, () => new Promise((done, failed) => {
+  const counts = native
+    ? (await import("node:module")).createRequire(import.meta.url)("../native/bake/bake.node")({ ...job, threads })
+    : await Promise.all(Array.from({ length: threads }, () => new Promise((done, failed) => {
     const w = new Worker(fileURLToPath(import.meta.url), { workerData: { job, next } });
     w.on("message", done);
     w.on("error", failed);
@@ -684,7 +689,7 @@ async function main() {
     size, normalOnly, by: "bake.mjs", raysPerTexel: SUB * SUB, rays: sum("rays"), threads, reachPct: info.reach * 100, overlappedFaces: info.overlapped,
     missedTexels: [sum("missed"), sum("missedLeft")], behindTexels: [sum("behind"), sum("behindLeft")],
     steepPct: +((100 * sum("steep")) / (size * size)).toFixed(3), seconds: +((Date.now() - t0) / 1000).toFixed(1),
-    glow: !!maps.emissive, ao: P.ao || 0, aoRays: sum("aoRays"), passes,
+    ...(native && { engine: "embree4" }), glow: !!maps.emissive, ao: P.ao || 0, aoRays: sum("aoRays"), passes,
   } }));
 }
 

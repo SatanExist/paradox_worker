@@ -26,6 +26,13 @@ COPY tools_node/package.json tools_node/package-lock.json ./
 RUN npm ci --omit=dev
 COPY tools_node/bake.mjs tools_node/decode.mjs tools_node/simplify.mjs tools_node/game.mjs tools_node/graft.mjs tools_node/pairs.mjs tools_node/lod.mjs tools_node/pose.mjs tools_node/repair.mjs tools_node/stats.mjs tools_node/tangents.mjs ./
 
+FROM native AS baker
+RUN apt-get update && apt-get install -y --no-install-recommends libembree-dev && rm -rf /var/lib/apt/lists/*
+COPY --from=tools_node /usr/local/include/node /usr/local/include/node
+COPY native/bake/bake.cpp /bake/
+RUN g++ -std=c++20 -O2 -Wall -Wextra -pthread -fno-fast-math -ffp-contract=off -fPIC -shared \
+    -I/usr/local/include/node /bake/bake.cpp -lembree4 -o /bake/bake.node
+
 FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -63,6 +70,11 @@ COPY worker_tools.py /app/worker_tools.py
 COPY --from=tools_node /usr/local/bin/node /usr/local/bin/node
 COPY --from=tools_node /app/tools_node /app/tools_node
 ENV TOOLS_NODE_DIR=/app/tools_node
+
+RUN apt-get update && apt-get install -y --no-install-recommends libembree4-4 && rm -rf /var/lib/apt/lists/*
+COPY --from=baker /bake/bake.node /app/native/bake/
+COPY native/bake/test.cjs /app/native/bake/
+RUN node native/bake/test.cjs
 
 RUN PYTHONPATH=/app python native/game_geometry/tests/gate.py && \
     python -c "import trimesh, pymeshlab, runpod, coacd, igl, igl.copyleft.cgal, igl.embree, skimage.measure, CGAL.CGAL_Alpha_wrap_3, manifold3d, studio_bridge.print_remesh, studio_bridge.print_solid, studio_bridge.game_collision, studio_bridge.game_cover, studio_bridge.game_godot, studio_bridge.game_lod, studio_bridge.game_look, studio_bridge.game_steps, studio_bridge.game_turn; from studio_bridge.tools_ops import OPERATIONS; print('tools ok', sorted(OPERATIONS))" && \
