@@ -6,7 +6,10 @@
 // Two ways to cut: to a triangle budget (targetTris), or — with maxErrorPct — to as few
 // triangles as keep the surface within that share of the model's size, targetTris then
 // being the most it may keep.
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { Logger, NodeIO } from "@gltf-transform/core";
 import { ALL_EXTENSIONS } from "@gltf-transform/extensions";
 import { center, compactPrimitive, dedup, dequantize, getBounds, prune, reorder, textureCompress, weld } from "@gltf-transform/functions";
@@ -616,7 +619,7 @@ if (params.forBake) {
 const modelScale = Math.max(...prims.map((p) => p.scale), 1e-9);
 
 const cleaned = triangleCount(prims);
-const labels = piecesBefore(prims);
+const labels = params.geometry ? null : piecesBefore(prims);
 if (maxError !== null) {
   cutWithin(prims, maxError, modelScale);
   steps.push(`triangles cut within ${maxError * 100}% of the model's size`);
@@ -624,7 +627,40 @@ if (maxError !== null) {
 if (keep) steps.push(`kept ${keepPoints(prims)} vertices where a first cut lost detail`);
 let seamsLoosened = false;
 protectSkinCuts(prims);
-if (drawnCount(prims) > targetTris) {
+let geometry;
+if (params.geometry) {
+  if (!params.forBake || targetTris !== 20000 || prims.length !== 1 || prims[0].draws !== 1 || keep || maxError) {
+    throw new Error("unexpected geometry job");
+  }
+  const { prim, positions, indices } = prims[0];
+  const cwd = process.env.PW_GAME_WORK;
+  const bridge = fileURLToPath(new URL("../studio_bridge/game_geometry.py", import.meta.url));
+  writeFileSync(join(cwd, "positions.bin"), positions);
+  writeFileSync(join(cwd, "indices.bin"), Uint32Array.from(indices));
+  const run = spawnSync(process.env.PW_GAME_PYTHON, [bridge], { cwd, encoding: "utf8" });
+  if (run.error) throw run.error;
+  if (run.status !== 0) throw new Error(run.stderr.trim().slice(-300));
+  geometry = JSON.parse(run.stdout);
+  const bytes = Uint8Array.from(readFileSync(join(cwd, "mesh.bin"))).buffer;
+  const [n, m] = new Uint32Array(bytes, 0, 2);
+  if (!m || m > targetTris || !n || bytes.byteLength !== 8 + 12 * (n + m)) throw new Error("invalid mesh");
+  const xyz = new Float32Array(bytes, 8, 3 * n);
+  const faces = new Uint32Array(bytes, 8 + 12 * n, 3 * m);
+  const { BufferGeometry, BufferAttribute } = await import("three");
+  const mesh = new BufferGeometry();
+  mesh.setAttribute("position", new BufferAttribute(xyz, 3));
+  mesh.setIndex(new BufferAttribute(faces, 1));
+  mesh.computeVertexNormals();
+  const buffer = prim.getAttribute("POSITION").getBuffer();
+  const accessor = (type, array) => doc.createAccessor().setBuffer(buffer).setType(type).setArray(array);
+  // No correspondence to the old UV islands, tangents, materials or vertex IDs survives a wrap.
+  for (const name of prim.listSemantics()) prim.setAttribute(name, null);
+  prim.setMaterial(null);
+  prim.setIndices(accessor("SCALAR", faces));
+  prim.setAttribute("POSITION", accessor("VEC3", xyz));
+  prim.setAttribute("NORMAL", accessor("VEC3", mesh.getAttribute("normal").array));
+  steps.push("static bake geometry " + geometry.route + " (" + m + " triangles)");
+} else if (drawnCount(prims) > targetTris) {
   // The budget is what was asked for, so the error limit is off. UV seams stay locked, which
   // keeps textures in place; AI models are so full of seams that this can stop well short.
   // Joined across seams (forBake), only Permissive gets far: without it meshopt stalled at 8x the budget.
@@ -648,10 +684,11 @@ if (drawnCount(prims) > targetTris) {
     seamsLoosened = true;
   }
 }
-const specks = piecesGone(prims, labels);
+const specks = geometry ? { pieces: 0, triangles: 0 } : piecesGone(prims, labels);
 if (specks.pieces) steps.push(`removed ${specks.pieces} separate pieces smaller than the cut's error elsewhere (${specks.triangles} triangles)`);
 let emptied = 0;
 for (const p of prims) {
+  if (geometry) continue;
   if (!p.indices.length) {
     // cut away entirely: a primitive with no triangles is not valid glTF, readers refuse the file
     p.prim.dispose();
@@ -777,7 +814,8 @@ process.stdout.write(
     steps,
     before,
     after,
-    budgetReached: after.triangles <= targetTris * 1.05,
+    ...(geometry ? { geometry } : {}),
+    budgetReached: after.triangles <= targetTris * (geometry ? 1 : 1.05),
     // Textures may now be drawn across where their pieces lay apart (tools_ops checks for streaks).
     seamsLoosened,
     specks,

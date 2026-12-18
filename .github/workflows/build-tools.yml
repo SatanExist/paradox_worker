@@ -5,6 +5,9 @@ on:
     branches: [main, feat/trellis2-poc]
     paths:
       - "Dockerfile.tools"
+      - "native/game_geometry/**"
+      - "studio_bridge/game_geometry.py"
+      - "tools_blender/bake.py"
       - "worker_tools.py"
       - "studio_bridge/tools_ops.py"
       - "studio_bridge/print_remesh.py"

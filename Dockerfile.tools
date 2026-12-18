@@ -5,7 +5,19 @@
 # Kept small on purpose: trimesh + pymeshlab cover print prep, libigl (its CGAL booleans) + cgal (Alpha Wrap) the
 # solid, manifold3d the fast union of clean pieces, scikit-image the voxel fallback; Node + gltf-transform unpack
 # compressed GLBs (Draco / meshopt / quantized) before trimesh reads them and run game prep
-# (game.mjs: simplify + sharp for textures). Blender (headless) goes in its own image.
+# (game.mjs: simplify + sharp for textures). The opt-in game path uses a private headless Blender binary.
+
+FROM python:3.11-slim AS native
+RUN apt-get update && apt-get install -y --no-install-recommends g++ && rm -rf /var/lib/apt/lists/*
+COPY native/game_geometry /build
+RUN sh /build/build.sh
+
+FROM python:3.11-slim AS blender
+ARG BLENDER_URL=https://download.blender.org/release/Blender4.5/blender-4.5.15-linux-x64.tar.xz
+RUN python -c "import os,urllib.request; urllib.request.urlretrieve(os.environ['BLENDER_URL'], '/tmp/blender.tar.xz')" && \
+    echo "0d2b8bb2efe97e6c8eb57de6b7322f8800e1984e3125b60decca5f6771e4773e  /tmp/blender.tar.xz" | sha256sum -c - && \
+    python -c "import tarfile; tarfile.open('/tmp/blender.tar.xz').extractall('/opt', filter='data')" && \
+    mv /opt/blender-4.5.15-linux-x64 /opt/blender
 
 # gltf-transform and its decoders are plain JS + wasm: installed here, copied over with the node binary.
 FROM node:20-slim AS tools_node
@@ -23,7 +35,7 @@ WORKDIR /app
 
 # pymeshlab wheels need GL / glib at import time even headless.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgl1 \
+    libgl1 libx11-6 libxfixes3 libxi6 libxrender1 libxkbcommon0 libxxf86vm1 libsm6 libegl1 libxext6 \
     libglib2.0-0 \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
@@ -33,6 +45,12 @@ RUN pip install --upgrade pip && \
         "libigl==2.6.3" "scikit-image==0.26.0" "cgal==6.0.1.post202410241521" "coacd==1.0.14" \
         "manifold3d==3.5.4"
 
+COPY --from=native /build/bin /app/native/game_geometry/bin
+COPY --from=native /build/tests/adapter.py /build/tests/gate.py /app/native/game_geometry/tests/
+COPY --from=blender /opt/blender /opt/blender
+COPY tools_blender/bake.py /app/tools_blender/bake.py
+RUN python native/game_geometry/tests/adapter.py && /opt/blender/blender -b --factory-startup --version
+COPY studio_bridge/game_geometry.py /app/studio_bridge/game_geometry.py
 COPY studio_bridge/__init__.py /app/studio_bridge/__init__.py
 COPY studio_bridge/mesh_repair.py /app/studio_bridge/mesh_repair.py
 COPY studio_bridge/tools_ops.py /app/studio_bridge/tools_ops.py
@@ -46,7 +64,8 @@ COPY --from=tools_node /usr/local/bin/node /usr/local/bin/node
 COPY --from=tools_node /app/tools_node /app/tools_node
 ENV TOOLS_NODE_DIR=/app/tools_node
 
-RUN python -c "import trimesh, pymeshlab, runpod, coacd, igl, igl.copyleft.cgal, igl.embree, skimage.measure, CGAL.CGAL_Alpha_wrap_3, manifold3d, studio_bridge.print_remesh, studio_bridge.print_solid, studio_bridge.game_collision, studio_bridge.game_cover, studio_bridge.game_godot, studio_bridge.game_lod, studio_bridge.game_look, studio_bridge.game_steps, studio_bridge.game_turn; from studio_bridge.tools_ops import OPERATIONS; print('tools ok', sorted(OPERATIONS))" && \
+RUN PYTHONPATH=/app python native/game_geometry/tests/gate.py && \
+    python -c "import trimesh, pymeshlab, runpod, coacd, igl, igl.copyleft.cgal, igl.embree, skimage.measure, CGAL.CGAL_Alpha_wrap_3, manifold3d, studio_bridge.print_remesh, studio_bridge.print_solid, studio_bridge.game_collision, studio_bridge.game_cover, studio_bridge.game_godot, studio_bridge.game_lod, studio_bridge.game_look, studio_bridge.game_steps, studio_bridge.game_turn; from studio_bridge.tools_ops import OPERATIONS; print('tools ok', sorted(OPERATIONS))" && \
     cd /app/tools_node && node -e "Promise.all([import('@gltf-transform/core'), import('sharp'), import('three'), import('mikktspace')]).then(([, s, t]) => console.log('gltf-transform ok, sharp', s.default.versions.sharp, 'three', t.REVISION))"
 
 ARG PARADOX_BUILD_SHA=dev

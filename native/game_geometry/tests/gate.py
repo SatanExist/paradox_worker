@@ -1,0 +1,52 @@
+"""Run in the tools image with PYTHONPATH=/app. No assets, network or GPU."""
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+from studio_bridge import tools_ops as ops
+
+
+def check():
+    params = dict(bake=True, textureSize=4096, targetTris=20000)
+    prim = dict(attributes={"POSITION": 0, "TEXCOORD_0": 1}, material=0)
+    model = dict(meshes=[dict(primitives=[prim])], nodes=[dict(mesh=0)], scenes=[dict(nodes=[0])],
+                 accessors=[dict(componentType=5126, min=[-1]*3, max=[1]*3)], textures=[{}],
+                 materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))])
+    path = Path("unused.glb")
+    with patch.dict(os.environ), patch.object(ops, "_glb_json", return_value=model) as read:
+        os.environ.pop("PW_GAME_GEOMETRY", None)
+        assert not ops._geometry_enabled(path, {**params, "geometry": True})
+        read.assert_not_called()
+        os.environ["PW_GAME_GEOMETRY"] = "1"
+        assert ops._geometry_enabled(path, params)
+        for option in (dict(bake=False), dict(targetTris=15000), dict(textureSize=2048),
+                       dict(autoBudget=True), dict(maxErrorPct=.1), dict(height=True), dict(lods=True)):
+            assert not ops._geometry_enabled(path, {**params, **option})
+        for item, changes in (
+            (model, dict(skins=[{}])), (model, dict(animations=[{}])), (prim, dict(targets=[{}])),
+            (prim, dict(mode=5)), (model, dict(nodes=[dict(mesh=0)]*2)),
+            (model["nodes"][0], dict(extensions={"EXT_mesh_gpu_instancing": {}})),
+            (model["nodes"][0], dict(scale=[-1, 1, 1])),
+            (model["materials"][0], dict(alphaMode="BLEND")),
+            (model["materials"][0], dict(pbrMetallicRoughness={})),
+            (model["meshes"][0], dict(primitives=[prim, prim])),
+            (model["accessors"][0], dict(max=[3]*3)),
+        ):
+            with patch.dict(item, changes):
+                assert not ops._geometry_enabled(path, params), changes
+        with (patch.object(ops, "_triangles_in_file", return_value=20001),
+              patch.object(ops, "_geometry_blender", return_value="blender"),
+              patch.object(ops, "_game_prep", side_effect=RuntimeError("blocked")) as cut):
+            try:
+                ops._game_prep_job(path, path, params)
+            except RuntimeError as err:
+                assert str(err) == "blocked"
+            else:
+                raise AssertionError("silent fallback")
+            cut.assert_called_once()
+            assert cut.call_args.kwargs["geometry"] and cut.call_args.args[2]["forBake"]
+    print("static bake gate passed")
+
+
+if __name__ == "__main__":
+    check()

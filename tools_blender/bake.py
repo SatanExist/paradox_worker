@@ -287,6 +287,10 @@ for o in low:
 # RE_bake_normal_world_to_tangent). 18 of 18 mech bakes came out the same (Blender's way: 11 of 12), the maps as
 # Blender's inside the islands to one step, look the same on mech, scorpion and dog, ~10 s more a bake (2026-11-21).
 TANGENTS = PARAMS.get("tangents") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools_node", "tangents.mjs")
+# Static geometry only. Blender can return a zero weighted normal on a valid fan.
+# Supply the same oriented normal to MikkTSpace, the baker and graft, before UV splitting.
+static_geometry = UNWRAP_ONLY and PARAMS.get("staticGeometry")
+repaired_normals = 0
 corner_normals, corner_tangents = [], []
 triangles_before = 0
 for o in low:
@@ -302,6 +306,23 @@ for o in low:
     mesh.loops.foreach_get("vertex_index", loop_vertex)
     normals = np.empty(n * 3, dtype=np.float32)
     mesh.corner_normals.foreach_get("vector", normals)
+    if static_geometry:
+        vectors = normals.reshape(-1, 3)
+        bad = ~np.any(vectors, axis=1)
+        if bad.any():
+            xyz = co.reshape(-1, 3).astype(np.float64)
+            a, b, c = xyz[loop_vertex].reshape(-1, 3, 3).transpose(1, 0, 2)
+            faces = np.cross(b - a, c - a)
+            sums = np.zeros_like(xyz)
+            np.add.at(sums, loop_vertex, faces.repeat(3, axis=0))
+            replacement = sums[loop_vertex[bad]]
+            cancelled = ~np.any(replacement, axis=1)
+            replacement[cancelled] = faces[np.flatnonzero(bad)[cancelled] // 3]
+            lengths = np.linalg.norm(replacement, axis=1)
+            if not (lengths > 0).all():
+                raise SystemExit("invalid triangle normal")
+            vectors[bad] = replacement / lengths[:, None]
+            repaired_normals += int(bad.sum())
     uv = np.empty(n * 2, dtype=np.float32)
     mesh.uv_layers.active.data.foreach_get("uv", uv)
     work = tempfile.mkdtemp(prefix="tangents-")
@@ -338,7 +359,11 @@ def write_corners():
         loop_vertex = np.empty(n, dtype=np.int64)
         mesh.loops.foreach_get("vertex_index", loop_vertex)
         normals = np.empty(n * 3, dtype=np.float32)
-        mesh.corner_normals.foreach_get("vector", normals)
+        if static_geometry:
+            start = sum(len(part) for part in corners)
+            normals[:] = corner_normals[start:start+n].ravel()
+        else:
+            mesh.corner_normals.foreach_get("vector", normals)
         uv = np.empty(n * 2, dtype=np.float32)
         mesh.uv_layers.active.data.foreach_get("uv", uv)
         corners.append(np.hstack([co.reshape(-1, 3)[loop_vertex], normals.reshape(-1, 3), uv.reshape(-1, 2)]).astype(np.float32))
@@ -370,7 +395,8 @@ if UNWRAP_ONLY:
     np.vstack(rows).tofile(os.path.join(OUT, "light.f32"))
     with open(os.path.join(OUT, "light.json"), "w") as fh:
         json.dump({"margin": MARGIN, "reach": REACH, "overlapped": overlapped}, fh)
-    print(json.dumps({"unwrap": {"seconds": round(time.time() - t0, 1)}}))
+    print(json.dumps({"unwrap": {"seconds": round(time.time() - t0, 1),
+                                 **({"repairedNormals": repaired_normals} if static_geometry else {})}}))
     sys.exit(0)
 
 

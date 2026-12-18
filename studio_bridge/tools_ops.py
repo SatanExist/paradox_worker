@@ -32,6 +32,7 @@ import json
 import math
 import os
 import shutil
+import sys
 import struct
 import subprocess
 import tempfile
@@ -1341,12 +1342,14 @@ def _game_mjs(in_path: Path, out_path: Path, job: dict[str, Any]) -> dict[str, A
     node = shutil.which("node")
     if not node or not (TOOLS_NODE / "game.mjs").is_file():
         raise RuntimeError("no gltf-transform here to prepare the model")
-    done = subprocess.run(
-        [node, str(TOOLS_NODE / "game.mjs"), str(in_path), str(out_path), json.dumps(job)],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
+    cmd = [node, str(TOOLS_NODE / "game.mjs"), str(in_path), str(out_path), json.dumps(job)]
+    if job.get("geometry"):
+        # The Python bridge and its native children must stop with Node, even on timeout.
+        with tempfile.TemporaryDirectory(prefix="geometry-") as work:
+            env = {**os.environ, "PW_GAME_WORK": work, "PW_GAME_PYTHON": sys.executable}
+            done = _run_tree(cmd, None, 600, env)
+    else:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if done.returncode != 0:
         raise RuntimeError(f"could not prepare the model: {done.stderr.strip()[-300:]}")
     # The result is the last line; anything a library printed before it is not ours to parse.
@@ -1372,6 +1375,11 @@ AO_FAR, AO_FAR_MORPHS = 0.1, 0.03
 def _blender() -> str | None:
     """Blender for baking: BLENDER_BIN, else one on the PATH; None where there is none (the tools image)."""
     return os.getenv("BLENDER_BIN") or shutil.which("blender")
+
+
+def _geometry_blender():
+    private = Path("/opt/blender/blender")
+    return str(private) if private.is_file() else _blender()
 
 
 def _without_skin(path: Path, labelled: bool = False) -> Path:
@@ -1448,7 +1456,7 @@ def _blender_bakes(meta: dict[str, Any], normal_only: bool) -> str | None:
 
 
 def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Path | None = None, quick: bool = False,
-          fill: bool = False, height: bool = False, far: float = 0.0) -> dict[str, Any]:
+          fill: bool = False, height: bool = False, far: float = 0.0, geometry: dict | None = None) -> dict[str, Any]:
     """Bake the original's look onto the cut in place: Blender (tools_blender/bake.py) makes new UVs and
     bakes base colour, roughness, metalness and a normal map carrying the shape the cut took away, then
     tools_node/graft.mjs puts them into the cut itself, so its nodes, skins, clips and morph targets stay
@@ -1468,7 +1476,7 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     0.05 but the statue's 6.75 -> 6.32 (both under 7), and a look took half the time (882 -> 422 s in all). Whole auto
     jobs on a quiet PC: dog 195 -> 173 s, mech 174 -> 155, bust 216 -> 194; the same rungs looked at, the same bytes out."""
     turned = steps = None
-    if not quick:
+    if not quick and geometry is None:
         from studio_bridge.game_steps import load_original, smooth_steps
         from studio_bridge.game_turn import turn_diagonals
 
@@ -1492,6 +1500,8 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
         settings = {"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": normal_only,
                     **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}),
                     **({"height": True} if height else {}), **({"far": far} if far and not quick else {}), **({"unwrapOnly": True} if own else {})}
+        if geometry is not None:
+            settings["staticGeometry"] = True
         if not quick:  # the search's looks are judged without it (game_look draws no occlusion), so they skip it
             gltf = _glb_json(in_path)
             morphs = any(p.get("targets") for m in gltf.get("meshes", []) for p in m.get("primitives", []))
@@ -1502,21 +1512,32 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
                     if "skin" in node and "mesh" in node:
                         settings["meshSkin"].setdefault(str(node["mesh"]), node["skin"])
         files = [str(heavy_both), str(both), str(work)]
-        commands = [[_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--", *files, json.dumps(settings)]]
+        if geometry is not None and (not own or normal_only):
+            raise RuntimeError("geometry requires full colour bake.mjs")
+        commands = [[_geometry_blender() if geometry is not None else _blender(), "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(TOOLS_BLENDER / "bake.py"), "--", *files, json.dumps(settings)]]
         if own:
             commands.append([shutil.which("node") or "node", str(TOOLS_NODE / "bake.mjs"), files[0], files[2], json.dumps(settings)])
         started = time.monotonic()
-        for command in commands:
+        for i, command in enumerate(commands):
+            stage_start = time.monotonic()
             try:  # the whole tree: Blender's own node helpers go with it
                 done = _run_tree(command, None, max(1, BAKE_LIMIT_S - (time.monotonic() - started)), None)
             except subprocess.TimeoutExpired:  # a RuntimeError, so the plain cut is kept (_best_of)
                 raise RuntimeError(f"could not bake the textures in {BAKE_LIMIT_S // 60} minutes") from None
             lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
             if done.returncode != 0 or not lines:
-                raise RuntimeError(f"could not bake the textures: {(done.stderr or done.stdout).strip()[-300:]}")
+                if geometry is None:
+                    raise RuntimeError(f"could not bake the textures: {(done.stderr or done.stdout).strip()[-300:]}")
+                raise RuntimeError(f"could not bake the textures ({Path(command[0]).name}, exit {done.returncode}): "
+                                   f"{(done.stderr or done.stdout).strip()[-300:]}")
+            if geometry is not None:
+                if i == 0:
+                    geometry["repairedNormals"] = json.loads(lines[-1])["unwrap"]["repairedNormals"]
+                geometry[("uvSec", "bakeSec")[i]] = time.monotonic() - stage_start
         info = json.loads(lines[-1])["bake"]
         if own:
             info["seconds"] = round(time.monotonic() - started, 1)  # with the unwrap
+        stage_start = time.monotonic()
         grafted = subprocess.run(
             [shutil.which("node") or "node", str(TOOLS_NODE / "graft.mjs"), str(out_path), str(work), str(baked), *(["quick"] if quick else [])],
             capture_output=True,
@@ -1525,6 +1546,12 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
         )
         if grafted.returncode != 0:
             raise RuntimeError(f"could not put the baked textures on the model: {grafted.stderr.strip()[-300:]}")
+        if geometry is not None:
+            geometry["graftSec"] = time.monotonic() - stage_start
+            count = _triangles_in_file(baked)
+            if (info.get("by") != "bake.mjs" or info.get("size") != size
+                    or not 0 < count <= 20000 or count != _triangles_in_file(out_path)):
+                raise RuntimeError("unexpected texture size or triangle count after graft")
         shutil.copyfile(baked, out_path)
         lines = [line for line in grafted.stdout.splitlines() if line.startswith("{")]
         if lines:
@@ -1852,7 +1879,39 @@ def _search(in_path: Path, texture_size: int, ok_pct: float, purpose_name: str, 
 BOTH_UNDER_TRIS = 100_000
 
 
-def _best_of(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str, Any]:
+def _geometry_enabled(path: Path, params: dict) -> bool:
+    """Pilot only. The operator flag is never read from a job."""
+    if (os.getenv("PW_GAME_GEOMETRY") != "1" or not params.get("bake")
+            or params.get("targetTris") != 20000 or params.get("textureSize") != 4096
+            or any(params.get(k) for k in ("autoBudget", "height", "maxErrorPct", "regularize", "lods",
+                                           "impostor", "godot", "moving"))):
+        return False
+    meta = _glb_json(path)
+    if (meta.get("animations") or meta.get("skins") or len(meta.get("meshes", [])) != 1
+            or not _has_colour(meta) or _blender_bakes(meta, False)):
+        return False
+    prims = meta["meshes"][0]["primitives"]
+    nodes = [n for n in meta.get("nodes", []) if "mesh" in n]
+    if len(nodes) != 1 or len(prims) != 1 or prims[0].get("targets") or "skin" in nodes[0]:
+        return False
+    prim = prims[0]
+    # No reflected frames, quantized positions or inputs outside the native coordinate domain.
+    if len(meta.get("scenes", [])) != 1 or any("matrix" in n or min(n.get("scale", [1])) <= 0
+                                               for n in meta["nodes"]):
+        return False
+    pos = meta["accessors"][prim["attributes"]["POSITION"]]
+    if (pos["componentType"] != 5126 or "min" not in pos or "max" not in pos
+            or sum(max(abs(a), abs(b))**2 for a, b in zip(pos["min"], pos["max"])) > 4):
+        return False
+    if "material" not in prim or "JOINTS_0" in prim["attributes"]:
+        return False
+    mat = meta["materials"][prim["material"]]
+    return (mat.get("alphaMode", "OPAQUE") == "OPAQUE"
+            and "baseColorTexture" in mat.get("pbrMetallicRoughness", {})
+            and "TEXCOORD_0" in prim["attributes"])
+
+
+def _best_of(in_path: Path, out_path: Path, params: dict[str, Any], *, allow_geometry=False) -> dict[str, Any]:
     """With bake: the cut by shape alone, baked. Made side by side with the plain cut at first, the baked
     one was closer to the original at every budget on all six bench models once its UVs were packed
     tightly (16 of 16: camera 5k 3.44 -> 1.13%, drill 20k 0.45 -> 0.28%, mech 20k 12.98 -> 2.41%), so on
@@ -1861,7 +1920,10 @@ def _best_of(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str,
     if not params.get("bake"):
         return _game_prep(in_path, out_path, plain)
     triangles = _triangles_in_file(in_path)
-    why_not = ("no Blender here" if not _blender()
+    geometry = allow_geometry and triangles > 20000 and _geometry_enabled(in_path, params)
+    if geometry and not _geometry_blender():
+        raise RuntimeError("geometry requires Blender")
+    why_not = ("no Blender here" if not geometry and not _blender()
                else "nothing was cut" if triangles <= int(params.get("targetTris") or 20000)
                else None)
     if not why_not:
@@ -1869,8 +1931,8 @@ def _best_of(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str,
         os.close(fd)
         baked_path = Path(name)
         try:
-            baked = _game_prep(in_path, baked_path, {**plain, "forBake": True})
-            if triangles <= BOTH_UNDER_TRIS:
+            baked = _game_prep(in_path, baked_path, {**plain, "forBake": True}, geometry=geometry)
+            if not geometry and triangles <= BOTH_UNDER_TRIS:
                 first = _game_prep(in_path, out_path, plain)
                 seen = [r["after"].get("look", {}).get("noticeablePct", math.inf) for r in (first, baked)]
                 # Alike to the eye (CesiumMan at 2000 judged at 128 px: 0% both), the one that bends better.
@@ -1889,6 +1951,8 @@ def _best_of(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str,
             shutil.copyfile(baked_path, out_path)
             return baked
         except RuntimeError as exc:
+            if geometry:
+                raise
             why_not = str(exc)[:160]
         finally:
             try:
@@ -1988,7 +2052,7 @@ def _mended(in_path: Path) -> dict[str, Any] | None:
 
 def _game_prep_job(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str, Any]:
     if not params.get("autoBudget"):
-        return _best_of(in_path, out_path, params)
+        return _best_of(in_path, out_path, params, allow_geometry=True)
     purpose_name, purpose = _purpose(params)
     ok_pct = float(params.get("maxNoticeablePct") or purpose["okPct"])
     texture_size = int(params.get("textureSize") or 2048)
@@ -2062,7 +2126,7 @@ def _game_prep_job(in_path: Path, out_path: Path, params: dict[str, Any]) -> dic
     return report
 
 
-def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[str, Any]:
+def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any], *, geometry=False) -> dict[str, Any]:
     # trimesh would flatten the model into one mesh and drop its textures; a game needs both,
     # so the whole job runs in gltf-transform, which also unpacks Draco / meshopt on the way in.
     # trimesh only reads both files afterwards, to measure how much the shape and shading changed.
@@ -2076,6 +2140,8 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
         job["maxErrorPct"] = float(params["maxErrorPct"])
     if params.get("forBake"):
         job["forBake"] = True
+        if geometry:
+            job["geometry"] = True
     if params.get("regularize") in ("light", "full"):
         job["regularize"] = params["regularize"]
     # What no one sees is found first: the cut leaves it out, and the cut is measured against the rest.
@@ -2098,7 +2164,9 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
             cutting = pool.submit(_game_mjs, in_path, out_path, job)
             reference = _Reference(original)
             result = cutting.result()
-    to_budget = "maxErrorPct" not in job
+    if geometry and (not result.get("geometry") or not result["budgetReached"]):
+        raise RuntimeError("geometry not applied or over budget")
+    to_budget = "maxErrorPct" not in job and not geometry
     deviation, lost = reference.compare(out_path, result["shift"], find_lost=to_budget)
     steps = list(result["steps"])
 
@@ -2211,7 +2279,7 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
 
         holes = first = see_through(in_path, out_path, result["shift"])
         also: tuple[int, ...] = ()
-        for _ in range(SEE_THROUGH_MENDS):
+        for _ in range(0 if geometry else SEE_THROUGH_MENDS):
             more = set(holes["originalFaces"]) - set(also)
             if holes["seeThroughPatchPx"] < SEE_THROUGH_HOLE_PX or not more:
                 break
@@ -2259,7 +2327,7 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
     height = None
     if job.get("forBake"):
         baked = _bake(in_path, out_path, result["shift"], job["textureSize"], fill=bool(params.get("fill")),
-                      height=bool(params.get("height")), far=max(deviation["maxPct"], deviation.get("lostMaxPct") or 0) / 100)
+                      geometry=result.get("geometry"), height=bool(params.get("height")), far=max(deviation["maxPct"], deviation.get("lostMaxPct") or 0) / 100)
         height = baked.get("height")
         if params.get("height"):
             steps.append(f"height map baked for parallax: grooves of the original down to {height['depthMm']:g} mm under the light surface "
@@ -2275,12 +2343,23 @@ def _game_prep(in_path: Path, out_path: Path, params: dict[str, Any]) -> dict[st
         if baked.get("diagonalsTurned") or baked.get("stepsSmoothed"):
             steps.append(f"before baking: {baked.get('diagonalsTurned', 0)} diagonals turned to lie on the original better, "
                          f"{baked.get('stepsSmoothed', 0)} corners moved off sharp steps the original hasn't got")
-        result["after"] = {**result["after"], "textures": len(_glb_json(out_path).get("textures", [])), "textureMaxPx": baked["size"], "fileMb": round(out_path.stat().st_size / 1048576, 2)}
+        final = _glb_json(out_path)
+        result["after"] = {**result["after"], "textures": len(final.get("textures", [])), "textureMaxPx": baked["size"], "fileMb": round(out_path.stat().st_size / 1048576, 2)}
+        if geometry:
+            # The intermediate primitive had no textures or material, and graft split its UV seams.
+            attributes = final["meshes"][0]["primitives"][0]["attributes"]
+            vertices = final["accessors"][attributes["POSITION"]]["count"]
+            if ("TEXCOORD_0" not in attributes or final["accessors"][attributes["TEXCOORD_0"]]["count"] != vertices
+                    or not final.get("materials") or not final.get("images")):
+                raise RuntimeError("incomplete baked geometry")
+            image_bytes = sum(final["bufferViews"][im["bufferView"]]["byteLength"] for im in final["images"])
+            result["after"].update(vertices=vertices, materials=len(final["materials"]), textureMb=round(image_bytes / 1048576, 2))
         if baked.get("vertexCacheMisses") and result["after"].get("vertexCache"):  # the bake's seams, ordered again
             result["after"]["vertexCache"] = {**result["after"]["vertexCache"], "after": baked["vertexCacheMisses"]}
 
     after = {
         **result["after"],
+        **({"geometry": result["geometry"]} if geometry else {}),
         "targetTris": job["targetTris"],
         "budgetReached": result["budgetReached"],
         "deviation": deviation,
