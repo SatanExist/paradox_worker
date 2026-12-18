@@ -147,18 +147,29 @@ function picked(accessor, pick) {
 // 4.4 -> 3.4 MB). No `effort` there: in sharp it turns on a palette, which moved half the pixels by up to 19.
 // `quick` (a look of the budget search, thrown away after): packed lightly, the same pixels as PNG keeps them all;
 // packing hard took 2.7 of the dog's 4 s here (2026-12-08). The JPEGs stay as they are: their pixels are what is judged.
-async function texture(name, jpeg = false, grey = false) {
+const parallel = native && !quick;
+
+async function encodeTexture(name) {
+  const path = join(bakeDir, `${name}.png`);
   if (rgba && name === "baseColor") {
     // Preserve straight alpha and the colours under zero coverage.
-    const bytes = readFileSync(join(bakeDir, "baseColor.png"));
+    const bytes = readFileSync(path);
     if ((await sharp(bytes).metadata()).channels !== 4) throw new Error("missing baked alpha");
-    return doc.createTexture(name).setImage(bytes).setMimeType("image/png");
+    return { image: bytes, mime: "image/png" };
   }
-  let png = sharp(readFileSync(join(bakeDir, `${name}.png`))).removeAlpha();
-  if (grey) png = png.toColourspace("b-w");
-  const image = await (jpeg ? png.jpeg({ quality: 90, chromaSubsampling: "4:4:4", mozjpeg: true })
-    : png.png(quick ? { compressionLevel: 1, adaptiveFiltering: false } : { compressionLevel: 9, adaptiveFiltering: true })).toBuffer();
-  return doc.createTexture(name).setImage(new Uint8Array(image)).setMimeType(jpeg ? "image/jpeg" : "image/png");
+  const png = sharp(parallel ? path : readFileSync(path)).removeAlpha();
+  if (name === "normal") {
+    let compressionLevel = quick ? 1 : 9;
+    if (parallel) {
+      const { width, height } = await png.metadata();
+      if (width === 4096 && height === 4096) compressionLevel = 6;
+    }
+    const image = await png.png({ compressionLevel, adaptiveFiltering: !quick }).toBuffer();
+    return { image, mime: "image/png" };
+  }
+  if (name === "occlusion") png.toColourspace("b-w");
+  const image = await png.jpeg({ quality: 90, chromaSubsampling: "4:4:4", mozjpeg: true }).toBuffer();
+  return { image, mime: "image/jpeg" };
 }
 // How strongly the surface reflects (KHR_materials_specular) is in none of the baked maps, and the new material
 // dropped it: Hunyuan writes specularColorFactor 2 (the operative came out darker than its original) or
@@ -181,12 +192,36 @@ function keptSpecular() {
 const specular = keptSpecular();
 // Only a normal map (the model had no textures): each part keeps its own material and gets the map.
 const normalOnly = !existsSync(join(bakeDir, "baseColor.png"));
+const hasEmission = !normalOnly && existsSync(join(bakeDir, "emissive.png"));
+const hasOcclusion = existsSync(join(bakeDir, "occlusion.png"));
+const encoded = new Map();
+if (parallel && !normalOnly) {
+  // This process handles one atlas. Bound simultaneous decoders and avoid
+  // retaining previous libvips operations while encoding the remaining maps.
+  sharp.concurrency(1);
+  sharp.cache(false);
+  const queue = ["normal", "metallicRoughness", "baseColor"];
+  if (hasEmission) queue.push("emissive");
+  if (hasOcclusion) queue.push("occlusion");
+  async function encodeNext() {
+    while (queue.length) {
+      const name = queue.shift();
+      encoded.set(name, await encodeTexture(name));
+    }
+  }
+  await Promise.all(Array.from({ length: 3 }, encodeNext));
+}
+// Only the ordered material assembly below may allocate document objects.
+async function texture(name) {
+  const { image, mime } = encoded.get(name) ?? await encodeTexture(name);
+  return doc.createTexture(name).setImage(image).setMimeType(mime);
+}
 const normalMap = await texture("normal");
 let material = normalOnly
   ? null
   : doc.createMaterial("baked")
-    .setBaseColorTexture(await texture("baseColor", true))
-    .setMetallicRoughnessTexture(await texture("metallicRoughness", true))
+    .setBaseColorTexture(await texture("baseColor"))
+    .setMetallicRoughnessTexture(await texture("metallicRoughness"))
     .setNormalTexture(normalMap)
     .setMetallicFactor(1)
     .setRoughnessFactor(1);
@@ -207,15 +242,15 @@ if (rgba) {
   material.setAlphaMode(rgba.alphaMode).setBaseColorFactor(rgba.baseColorFactor).setDoubleSided(rgba.doubleSided);
   if (rgba.alphaMode === "MASK") material.setAlphaCutoff(rgba.alphaCutoff);
 }
-if (emission && (!material || !existsSync(join(bakeDir, "emissive.png")))) throw new Error("missing emissive map");
-if (material && existsSync(join(bakeDir, "emissive.png"))) {
-  material.setEmissiveTexture(await texture("emissive", true)).setEmissiveFactor(emission?.factor ?? [1, 1, 1]);
+if (emission && !hasEmission) throw new Error("missing emissive map");
+if (material && hasEmission) {
+  material.setEmissiveTexture(await texture("emissive")).setEmissiveFactor(emission?.factor ?? [1, 1, 1]);
   if (emission) material.setDoubleSided(emission.doubleSided);
 }
 if (material && specular) material.setExtension("KHR_materials_specular", specular);
 // Ambient occlusion (bake.mjs, P.ao): a texture of its own, one grey channel (glTF reads its red), not in the
 // metal/roughness one's free red: that one is a JPEG, and a channel more there moves the other two's numbers.
-const occlusion = existsSync(join(bakeDir, "occlusion.png")) ? await texture("occlusion", true, true) : null;
+const occlusion = hasOcclusion ? await texture("occlusion") : null;
 if (material && occlusion) material.setOcclusionTexture(occlusion);
 
 let corners = 0;
