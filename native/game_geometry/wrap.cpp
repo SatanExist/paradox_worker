@@ -348,7 +348,7 @@ Mesh reduceMesh(Mesh &s) {
     }
   if (out.f.size() != s.count || !s.count)
     throw logic_error("count");
-  cout << " threads=" << workers << " rounds=" << s.rounds
+  cout << " threads=" << s.poolSize << " rounds=" << s.rounds
        << " bulkAccepted=" << s.bulkAccepted << " crossReject=" << s.crossReject
        << " tailStart=" << s.tailStart << " initMs=" << s.initMs
        << " bulkMs=" << s.bulkMs << " rebuildMs=" << s.rebuildMs

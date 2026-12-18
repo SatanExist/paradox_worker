@@ -1,5 +1,6 @@
 #pragma once
 #include "spatial.hpp"
+#include "pool.hpp"
 #include <atomic>
 #include <barrier>
 #include <functional>
@@ -199,6 +200,7 @@ struct Trial {
 // The calling thread participates. A completed pass is a publication barrier
 // for the next one. Chunk size changes scheduling only, never priority.
 class Team {
+  bool serial = false;
   barrier<> sync;
   atomic<Id> cursor;
   Id end = 0, grain = 0;
@@ -241,7 +243,15 @@ public:
     task = {};
     sync.arrive_and_wait();
   }
+  // Use the fan count even for the refit, whose work units are BVH ranges.
+  static constexpr Id serialLimit = 32;
+  void candidates(Id count) { serial = count <= serialLimit; }
   template<class F> void run(Id n, Id chunk, F fn) {
+    if (serial || n <= chunk || threads.empty()) {
+      if (n)
+        fn(0, n);
+      return;
+    }
     end = n;
     grain = chunk;
     task = fn;
@@ -1114,7 +1124,8 @@ struct Mesh : Trial {
     return mask;
   }
   void simplifyBatches(Id stop, Id workers, const vector<unsigned char> &frozen) {
-    Team team(workers);
+    poolSize = poolLimit(workers);
+    Team team(poolSize);
     RefitPlan plan(*this);
     vector<Key> best(x.size());
     vector<double> cost(f.size() * 3);
@@ -1179,6 +1190,7 @@ struct Mesh : Trial {
       Id cap = (count - stop) / 2;
       // Epoch in the high word avoids clearing the entire mesh on small bands.
       uint64_t epoch = uint64_t(rounds + 1) << 32;
+      team.candidates(n);
       team.run(n, 128, [&](Id first, Id last) {
         for (Id i = first; i < last; ++i) {
           Id a = chosen[i];
@@ -1224,6 +1236,7 @@ struct Mesh : Trial {
       if (trials.size() < size)
         trials.resize(size);
       ++rounds;
+      team.candidates(size);
       team.run(size, 32, [&](Id first, Id last) {
         for (Id i = first; i < last; ++i) {
           auto &p = trials[i];
@@ -1330,9 +1343,11 @@ struct Mesh : Trial {
       tests += p.tests;
     }
   }
+  Id poolSize = 1;
   void run(Id budget, Id workers = 1) {
     if (!budget)
       throw invalid_argument("budget");
+    // Keep batch selection independent of the CPU quota, including one CPU.
     bool bulk = workers > 1 && !audit && f.size() > budget;
     auto start = chrono::steady_clock::now();
     init(budget, bulk);

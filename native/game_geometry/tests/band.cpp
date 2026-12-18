@@ -36,6 +36,33 @@ Mesh simplify(Id workers) {
 }
 
 int main() {
+#ifdef __linux__
+  assert(quotaLimit(20, -1, 100000) == 20);
+  assert(quotaLimit(20, 50000, 100000) == 1);
+  assert(quotaLimit(20, 250000, 100000) == 2);
+  assert(quotaLimit(4, 800000, 100000) == 4);
+#endif
+  {
+    // A small fan count also serializes refit, even with many tree ranges.
+    const unsigned participants = poolLimit(2);
+    Team team(participants);
+    auto caller = this_thread::get_id();
+    for (Id n : {Team::serialLimit, Team::serialLimit + 1, Id(1)}) {
+      vector<int> visits(513);
+      team.candidates(n);
+      team.run(Id(visits.size()), 1, [&](Id first, Id last) {
+        if (n <= Team::serialLimit) {
+          assert(this_thread::get_id() == caller);
+          assert(first == 0 && last == visits.size());
+        } else if (participants > 1) {
+          assert(last == first + 1);
+        }
+        for (Id i = first; i < last; ++i)
+          ++visits[i];
+      });
+      assert(all_of(visits.begin(), visits.end(), [](int v) { return v == 1; }));
+    }
+  }
   assert(Mesh::band(0.) < Mesh::band(numeric_limits<double>::denorm_min()));
   assert(Mesh::band(.5) == Mesh::band(nextafter(1., 0.)));
   assert(Mesh::band(.5) < Mesh::band(1.));
