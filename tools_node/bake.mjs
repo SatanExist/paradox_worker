@@ -377,7 +377,7 @@ function work({ job, next }) {
 // ---------------------------------------------------------------- the main thread
 
 /** The heavy model in Blender's axes (Z up), its parts in one, what its materials hold beside. */
-async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly, meshSkin }) {
+async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly, meshSkin, rgba }) {
   const { NodeIO } = await import("@gltf-transform/core");
   const { ALL_EXTENSIONS } = await import("@gltf-transform/extensions");
   const sharp = (await import("sharp")).default;
@@ -393,17 +393,19 @@ async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly, meshSkin })
   const has = (name) => parts.some(([p]) => p.getAttribute(name));
 
   const pixels = new Map();
-  const picture = async (texture, info) => {
+  const picture = async (texture, info, alpha = false) => {
     if (!texture) return null;
-    if (!pixels.has(texture)) {
+    const key = alpha ? info : texture; // The same image can also supply an RGB-only slot.
+    if (!pixels.has(key)) {
       // the numbers as they are: a colour profile would bend the normals
-      const { data, info: i } = await sharp(texture.getImage(), { ignoreIcc: true, limitInputPixels: false })
-        .removeAlpha().toColourspace("srgb").raw().toBuffer({ resolveWithObject: true });
+      const image = sharp(texture.getImage(), { ignoreIcc: true, limitInputPixels: false });
+      const { data, info: i } = await (alpha ? image.ensureAlpha() : image.removeAlpha())
+        .toColourspace("srgb").raw().toBuffer({ resolveWithObject: true });
       const held = shared(Uint8Array, data.length);
       held.set(data);
-      pixels.set(texture, { data: held, w: i.width, h: i.height });
+      pixels.set(key, { data: held, w: i.width, h: i.height });
     }
-    return { ...pixels.get(texture), wrapS: info.getWrapS(), wrapT: info.getWrapT() };
+    return { ...pixels.get(key), wrapS: info.getWrapS(), wrapT: info.getWrapT() };
   };
   const mats = [];
   const matOf = new Map();
@@ -412,11 +414,11 @@ async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly, meshSkin })
     matOf.set(m, mats.length);
     const colour = m && !normalOnly;
     mats.push({ // a part with no material: glTF's default one, metalness 1 and roughness 1
-      factor: m ? m.getBaseColorFactor().slice(0, 3) : [1, 1, 1],
+      factor: m && !rgba ? m.getBaseColorFactor().slice(0, 3) : [1, 1, 1],
       rough: m ? m.getRoughnessFactor() : 1,
       metal: m ? m.getMetallicFactor() : 1,
       glow: m ? m.getEmissiveFactor() : [0, 0, 0],
-      base: colour ? await picture(m.getBaseColorTexture(), m.getBaseColorTextureInfo()) : null,
+      base: colour ? await picture(m.getBaseColorTexture(), m.getBaseColorTextureInfo(), rgba) : null,
       mr: colour ? await picture(m.getMetallicRoughnessTexture(), m.getMetallicRoughnessTextureInfo()) : null,
       glowMap: colour ? await picture(m.getEmissiveTexture(), m.getEmissiveTextureInfo()) : null,
       normal: m ? await picture(m.getNormalTexture(), m.getNormalTextureInfo()) : null,
@@ -429,6 +431,7 @@ async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly, meshSkin })
   const index = shared(Uint32Array, ni);
   const nor = has("NORMAL") ? shared(Float32Array, nv * 3) : null; // a part without keeps zeros: flat there
   const uvs = has("TEXCOORD_0") ? shared(Float32Array, nv * 2) : null;
+  const opacity = rgba && has("COLOR_0") ? shared(Float32Array, nv).fill(1) : null;
   const colours = !normalOnly && has("COLOR_0") ? shared(Float32Array, nv * 3).fill(1) : null;
   const owner = shared(Uint16Array, nv);
   // A moving model's parts (P.meshSkin, a mesh's skin by its index: the copy read here has lost its nodes' skins):
@@ -484,6 +487,7 @@ async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly, meshSkin })
       }
       if (K && colours) {
         K.getElement(i, el);
+        if (opacity && K.getElementSize() === 4) opacity[w] = el[3];
         for (let k = 0; k < 3; k++) colours[w * 3 + k] = el[k];
       }
       owner[w] = id;
@@ -513,7 +517,7 @@ async function heavyModel(highPath, { shift = [0, 0, 0], normalOnly, meshSkin })
     i0 += n;
   }
 
-  return { pos, index, nor, uvs, colours, mats, owner: mats.length > 1 ? owner : null, bone, joints, weights, parentOf: bone ? parentOf : null, extent: Math.max(...high.map((h, k) => h - low[k])) || 1,
+  return { pos, index, nor, uvs, colours, opacity, mats, owner: mats.length > 1 ? owner : null, bone, joints, weights, parentOf: bone ? parentOf : null, extent: Math.max(...high.map((h, k) => h - low[k])) || 1,
     diagonal: Math.hypot(...high.map((h, k) => h - low[k])) || 1 };
 }
 
@@ -590,16 +594,19 @@ function pad(maps, size, margin, island) {
       const y = (i / size) | 0;
       for (const name of names) {
         const m = maps[name];
-        for (let k = 0; k < 3; k++) {
+        const channels = m.length / valid.length;
+        for (let k = 0; k < channels; k++) {
           let [s, c] = [0, 0];
           for (let Y = Math.max(0, y - 1); Y <= Math.min(size - 1, y + 1); Y++) {
             for (let X = Math.max(0, x - 1); X <= Math.min(size - 1, x + 1); X++) {
               if (!valid[Y * size + X]) continue;
-              s += m[(Y * size + X) * 3 + k];
-              c++;
+              const offset = (Y * size + X) * channels;
+              const weight = channels === 4 && k < 3 ? m[offset + 3] : 1;
+              s += m[offset + k] * weight;
+              c += weight;
             }
           }
-          m[i * 3 + k] = Math.round(s / c);
+          m[i * channels + k] = c ? Math.round(s / c) : 0;
         }
       }
     }
@@ -612,6 +619,25 @@ function pad(maps, size, margin, island) {
     if (valid[i]) continue;
     maps.normal.set([128, 128, 255], i * 3);
     if (maps.occlusion) maps.occlusion.fill(255, i * 3, i * 3 + 3);
+  }
+  // Extend RGB into the transparent border for mipmaps, never the alpha itself.
+  const base = maps.baseColor;
+  if (base?.length === valid.length * 4) {
+    for (let i = 0; i < valid.length; i++) valid[i] = base[i * 4 + 3] > 0;
+    const spread = (i, j, next) => {
+      if (valid[j]) return;
+      valid[j] = 1;
+      base.copyWithin(j * 4, i * 4, i * 4 + 3);
+      next.push(j);
+    };
+    for (let i = 0; i < valid.length; i++) {
+      if (base[i * 4 + 3]) beside(i, (j) => spread(i, j, ring));
+    }
+    for (let step = 1; step < margin && ring.length; step++) {
+      const next = [];
+      for (const i of ring) beside(i, (j) => spread(i, j, next));
+      ring = next;
+    }
   }
 }
 
@@ -628,12 +654,13 @@ async function main() {
   const size = P.size ?? 2048;
   const normalOnly = !!P.normalOnly;
   const info = JSON.parse(readFileSync(path.join(dir, "light.json"), "utf8"));
-  const heavy = await heavyModel(highPath, P);
-  lap("heavy");
   // staticGeometry is set only by the worker's gated forBake path.
   const native = P.staticGeometry === true && process.env.PW_GAME_GEOMETRY === "1";
+  const rgba = native && P.rgba === true;
+  const heavy = await heavyModel(highPath, { ...P, rgba });
+  lap("heavy");
   if (native && (normalOnly || !P.ao || heavy.bone)) throw new Error("expected static colour bake with AO");
-  if (native && ![1024, 2048, 4096].includes(size)) throw new Error("invalid static bake resolution");
+  if (native && ![512, 1024, 2048, 4096].includes(size)) throw new Error("invalid static bake resolution");
   // For a single emissive map keep its factor in glTF, avoiding quantization of dim channels.
   const rawEmission = native && heavy.mats.length === 1 && !!heavy.mats[0].glowMap && heavy.mats[0].glow.some(x => x > 0);
   if (rawEmission) heavy.mats[0].glow = [1, 1, 1];
@@ -663,7 +690,7 @@ async function main() {
   lap("raster");
   const maps = { normal: shared(Uint8Array, size * size * 3), valid: shared(Uint8Array, size * size) };
   if (!normalOnly) {
-    maps.baseColor = shared(Uint8Array, size * size * 3);
+    maps.baseColor = shared(Uint8Array, size * size * (rgba ? 4 : 3));
     maps.metallicRoughness = shared(Uint8Array, size * size * 3);
     if (heavy.mats.some((m) => m.glow.some((x) => x > 0))) maps.emissive = shared(Uint8Array, size * size * 3);
   }
@@ -686,7 +713,7 @@ async function main() {
   lap("margin");
   const sharp = (await import("sharp")).default;
   const names = Object.keys(maps).filter((k) => k !== "valid");
-  await Promise.all(names.map((k) => sharp(Buffer.from(maps[k].buffer), { raw: { width: size, height: size, channels: 3 } })
+  await Promise.all(names.map((k) => sharp(Buffer.from(maps[k].buffer), { raw: { width: size, height: size, channels: maps[k].length / (size * size) } })
     .png({ compressionLevel: 3 }).toFile(path.join(dir, `${k}.png`))));
   lap("png");
   console.log(JSON.stringify({ bake: {

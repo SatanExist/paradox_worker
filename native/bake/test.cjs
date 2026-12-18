@@ -34,3 +34,14 @@ assert.throws(() => bake({...emissive,uvs:null}),/emission UVs/);
 assert.throws(() => bake({...emissive,maps}),/emission output/);
 console.log("Emission on black, UVs and output passed");
 console.log("Embree static bake: closest hit, falloff, samples, maps and bounds passed");
+
+// Halfway between opaque red and transparent black. Straight RGB must stay red.
+const edge = { ...glowMap, w:2, data:Uint8Array.of(255,0,0,255, 0,0,0,0) };
+const alphaJob = { ...job, mats:[{...job.mats[0], factor:[1,1,1], base:edge}],
+  uvs:new Float32Array(18).fill(.5), maps:{...maps,baseColor:new Uint8Array(4*pixels)} };
+bake(alphaJob);
+assert(alphaJob.maps.baseColor.every((v,i) => v===[255,0,0,128][i%4]));
+bake({...alphaJob,opacity:new Float32Array(9).fill(.5)});
+assert(alphaJob.maps.baseColor.every((v,i) => v===[255,0,0,64][i%4]));
+assert.throws(() => bake({...alphaJob,maps}), /invalid bake buffer/);
+console.log("Straight RGBA, bilinear filtering, vertex opacity and buffer sizes passed");

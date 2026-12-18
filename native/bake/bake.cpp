@@ -89,11 +89,11 @@ uint8_t gammaByte(double v) {
 struct Texture {
     Bytes buf;
     int w,h,s,t;
-    explicit Texture(Value v) {
+    explicit Texture(Value v,int channels=3) {
         if(v.absent()) return;
         w=v["w"].integer(1<<20); h=v["h"].integer(1<<20);
         s=v["wrapS"].integer(65535); t=v["wrapT"].integer(65535);
-        buf=v["data"].array<uint8_t>(size_t(w)*h*3);
+        buf=v["data"].array<uint8_t>(size_t(w)*h*channels);
     }
     explicit operator bool() const { return !buf.empty(); }
     static int at(double x,int n,int wrap) {
@@ -103,25 +103,38 @@ struct Texture {
         if(i<0) i+=period;
         return i<n ? i : 2*n-1-i;
     }
-    Vec read(double u,double v) const {
+    template<class Sample> Vec bilinear(double u,double v,Sample get) const {
         double x=u*w-.5,y=v*h-.5, x0=floor(x),y0=floor(y);
         double fx=x-x0,fy=y-y0;
+        int a=at(x0,w,s),b=at(x0+1,w,s),c=at(y0,h,t),d=at(y0+1,h,t);
+        return get(a,c)*((1-fx)*(1-fy)/255)+get(b,c)*(fx*(1-fy)/255)+
+               get(a,d)*((1-fx)*fy/255)+get(b,d)*(fx*fy/255);
+    }
+    Vec read(double u,double v) const {
         auto get=[&](int i,int j)->Vec {
             const auto* p=buf.data()+3*(size_t(j)*w+i);
             return {double(p[0]),double(p[1]),double(p[2])};
         };
-        int a=at(x0,w,s),b=at(x0+1,w,s),c=at(y0,h,t),d=at(y0+1,h,t);
-        return get(a,c)*((1-fx)*(1-fy)/255)+get(b,c)*(fx*(1-fy)/255)+
-               get(a,d)*((1-fx)*fy/255)+get(b,d)*(fx*fy/255);
+        return bilinear(u,v,get);
+    }
+    // Filter in linear light with coverage. Convert back to straight RGB only
+    // after combining all subsamples, so transparent black cannot darken edges.
+    template<class Linear> Vec rgba(double u,double v,double& alpha,Linear linear) const {
+        auto pixel=[&](int i,int j) {return buf.data()+4*(size_t(j)*w+i);};
+        alpha=bilinear(u,v,[&](int i,int j) {return Vec{double(pixel(i,j)[3]),0,0};}).x;
+        return bilinear(u,v,[&](int i,int j) {
+            auto p=pixel(i,j);
+            return linear(Vec{p[0]/255.,p[1]/255.,p[2]/255.})*p[3];
+        });
     }
 };
 struct Material {
     Vec base,glow;
     double rough,metal,scale;
     Texture colour,mr,normal,emission;
-    explicit Material(Value m):base(rgb(m["factor"])),glow(rgb(m["glow"])),
+    explicit Material(Value m,int channels):base(rgb(m["factor"])),glow(rgb(m["glow"])),
         rough(m["rough"].number()),metal(m["metal"].number()),scale(m["normalScale"].number()),
-        colour(m["base"]),mr(m["mr"]),normal(m["normal"]),emission(m["glowMap"]) {}
+        colour(m["base"],channels),mr(m["mr"]),normal(m["normal"]),emission(m["glowMap"]) {}
 };
 struct Hit {
     uint32_t f;
@@ -176,7 +189,8 @@ struct Baker {
     int size,threads;
     double reach,far,aoFar;
     bool backs;
-    Floats pos,nor,uv,tang,colour,light;
+    Floats pos,nor,uv,tang,colour,opacity,light;
+    bool rgba;
     span<uint32_t> idx;
     span<uint16_t> owner;
     span<int32_t> tri;
@@ -200,18 +214,21 @@ struct Baker {
         tang=job["tang"].array<float>(4*idx.size(),true);
         colour=job["colours"].array<float>(3*nv,true);
         owner=job["owner"].array<uint16_t>(nv,true);
+        size_t pixels=size*size;
+        base=job["maps"]["baseColor"].array<uint8_t>();
+        rgba=base.size()==4*pixels;
+        check(rgba || base.size()==3*pixels,"invalid albedo buffer");
+        opacity=job["opacity"].array<float>(nv,true);
         Value materials=job["mats"];
         int count=materials["length"].integer(65536);
-        for(int i=0;i<count;++i) mats.emplace_back(materials.element(i));
+        for(int i=0;i<count;++i) mats.emplace_back(materials.element(i),rgba?4:3);
         for(auto i:owner) check(i<count,"invalid material");
-        size_t pixels=size*size;
         tri=job["tri"].array<int32_t>(sub*sub*pixels);
         for(auto f:tri) check(size_t(f)<=light.size()/(3*stride),"invalid UV triangle");
         inside=job["inside"].array<uint8_t>(pixels);
         Value maps=job["maps"];
         valid=maps["valid"].array<uint8_t>(pixels);
         normal=maps["normal"].array<uint8_t>(3*pixels);
-        base=maps["baseColor"].array<uint8_t>(3*pixels);
         mr=maps["metallicRoughness"].array<uint8_t>(3*pixels);
         ao=maps["occlusion"].array<uint8_t>(3*pixels);
         emission=maps["emissive"].array<uint8_t>(3*pixels,true);
@@ -220,7 +237,7 @@ struct Baker {
             if(m.glow.x>0 || m.glow.y>0 || m.glow.z>0)
                 check(!emission.empty(),"missing emission output");
         }
-        for(auto buf:{light,pos,nor,uv,tang,colour})
+        for(auto buf:{light,pos,nor,uv,tang,colour,opacity})
             for(float v:buf) check(isfinite(v),"non-finite bake input");
         for(size_t i=0;i<lut.size();i++) {
             double x=i/4096.;
@@ -299,6 +316,7 @@ struct Baker {
         int pixel=y*size+x, fine=size*sub;
         double turn=rotation(pixel),rough=0,metal=0,visibility=0;
         Vec normals{},colours{},glow{};
+        double coverage=0;
         int got=0;
         bool inner=inside[pixel], missed=false,behind=false,left=false,steep=false;
         for(int s=0;s<sub*sub;s++) {
@@ -349,7 +367,17 @@ struct Baker {
             count.aoRays+=per;
             auto& m=material(h);
             Vec albedo=m.base;
-            if(m.colour) albedo=albedo.mul(linear(m.colour.read(h.u,h.v)));
+            if(rgba) {
+                double alpha=1;
+                if(m.colour)
+                    albedo=albedo.mul(m.colour.rgba(h.u,h.v,alpha,[&](Vec v){return linear(v);}));
+                if(!opacity.empty()) {
+                    double a=opacity[h.i]*h.a+opacity[h.j]*h.b+opacity[h.k]*h.c;
+                    albedo=albedo*a;
+                    alpha*=a;
+                }
+                coverage+=alpha;
+            } else if(m.colour) albedo=albedo.mul(linear(m.colour.read(h.u,h.v)));
             if(!colour.empty()) albedo=albedo.mul(h.mix(colour));
             colours=colours+albedo;
             Vec orm=m.mr?m.mr.read(h.u,h.v):Vec{1,1,1};
@@ -368,7 +396,13 @@ struct Baker {
             out[3*i+1]=gammaByte(col.y/got);
             out[3*i+2]=gammaByte(col.z/got);
         };
-        write(base,colours);
+        if(rgba) {
+            double divisor=coverage>0?coverage:1;
+            base[4*i]=gammaByte(colours.x/divisor);
+            base[4*i+1]=gammaByte(colours.y/divisor);
+            base[4*i+2]=gammaByte(colours.z/divisor);
+            base[4*i+3]=byte(coverage/got);
+        } else write(base,colours);
         if(!emission.empty()) write(emission,glow);
         normal[3*i]=byte(normals.x/got*.5+.5);
         normal[3*i+1]=byte(normals.y/got*.5+.5);

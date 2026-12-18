@@ -15,7 +15,9 @@ import sharp from "sharp";
 
 const [lowPath, bakeDir, outPath, mode, options] = process.argv.slice(2);
 const quick = mode === "quick";
-const emission = mode === "emission" && process.env.PW_GAME_GEOMETRY === "1" ? JSON.parse(options) : null;
+const native = process.env.PW_GAME_GEOMETRY === "1";
+const rgba = native && mode === "rgba" ? JSON.parse(options) : null;
+const emission = native && mode === "emission" ? JSON.parse(options) : rgba?.factor ? rgba : null;
 const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
 const doc = await io.read(lowPath);
 doc.setLogger(new Logger(Logger.Verbosity.ERROR));
@@ -145,6 +147,12 @@ function picked(accessor, pick) {
 // `quick` (a look of the budget search, thrown away after): packed lightly, the same pixels as PNG keeps them all;
 // packing hard took 2.7 of the dog's 4 s here (2026-12-08). The JPEGs stay as they are: their pixels are what is judged.
 async function texture(name, jpeg = false, grey = false) {
+  if (rgba && name === "baseColor") {
+    // Preserve straight alpha and the colours under zero coverage.
+    const bytes = readFileSync(join(bakeDir, "baseColor.png"));
+    if ((await sharp(bytes).metadata()).channels !== 4) throw new Error("missing baked alpha");
+    return doc.createTexture(name).setImage(bytes).setMimeType("image/png");
+  }
   let png = sharp(readFileSync(join(bakeDir, `${name}.png`))).removeAlpha();
   if (grey) png = png.toColourspace("b-w");
   const image = await (jpeg ? png.jpeg({ quality: 90, chromaSubsampling: "4:4:4", mozjpeg: true })
@@ -182,6 +190,10 @@ const material = normalOnly
     .setMetallicFactor(1)
     .setRoughnessFactor(1);
 // A model that gave off light of its own (Rodin's: all its colour is there) keeps its glow, baked too.
+if (rgba) {
+  material.setAlphaMode(rgba.alphaMode).setBaseColorFactor(rgba.baseColorFactor).setDoubleSided(rgba.doubleSided);
+  if (rgba.alphaMode === "MASK") material.setAlphaCutoff(rgba.alphaCutoff);
+}
 if (emission && (!material || !existsSync(join(bakeDir, "emissive.png")))) throw new Error("missing emissive map");
 if (material && existsSync(join(bakeDir, "emissive.png"))) {
   material.setEmissiveTexture(await texture("emissive", true)).setEmissiveFactor(emission?.factor ?? [1, 1, 1]);
@@ -255,7 +267,7 @@ for (const [meshIndex, mesh] of doc.getRoot().listMeshes().entries()) {
     else prim.setMaterial(material);
   }
 }
-await doc.transform(prune());
+await doc.transform(rgba ? prune({ keepSolidTextures: true }) : prune());
 // Tangents for the normal map, worked out the way Blender's bake did (MikkTSpace) on the very normals and UVs
 // above, so every viewer lays the relief the way it was baked instead of guessing its own (three.js guesses
 // from screen slopes); any tangents the cut came with are stale after the new UVs and get replaced. On 8

@@ -1158,6 +1158,13 @@ def _seen_faces_with(V, F, directions: int, pool, workers: int):
     return seen
 
 
+def _alpha_material(meta):
+    """Only for the admitted single-primitive static geometry path."""
+    prim = meta["meshes"][0]["primitives"][0]
+    mat = meta["materials"][prim["material"]]
+    return mat if mat.get("alphaMode") in ("MASK", "BLEND") else None
+
+
 def _hidden(in_path: Path, original=None, also: tuple[int, ...] = (), *, native_visibility=False) -> dict[str, Any] | None:
     """What of the original no one sees, worked out once per job: the points (model space) whose every face
     is hidden, written for game.mjs to leave out triangles with all three corners on them, and which faces
@@ -1180,9 +1187,13 @@ def _hidden(in_path: Path, original=None, also: tuple[int, ...] = (), *, native_
             spot = spot.reshape(-1)
             first = np.zeros(spot.max() + 1, np.int64)
             first[spot[::-1]] = np.arange(len(spot))[::-1]
-            cast = _native_seen_faces if native_visibility else _seen_faces
             monitor.stage("visibility")
-            seen = cast(V, F, HIDDEN_DIRECTIONS_HUGE if len(F) > HIDDEN_HUGE_TRIS else HIDDEN_DIRECTIONS)
+            if native_visibility and _alpha_material(_glb_json(in_path)):
+                # Opaque first-hit rays cannot decide visibility behind glass or cutouts.
+                seen = np.ones(len(F), dtype=bool)
+            else:
+                cast = _native_seen_faces if native_visibility else _seen_faces
+                seen = cast(V, F, HIDDEN_DIRECTIONS_HUGE if len(F) > HIDDEN_HUGE_TRIS else HIDDEN_DIRECTIONS)
             monitor.stage("hidden")
             cache.update(
                 seen=seen,
@@ -1535,15 +1546,17 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
     try:
         if not quick:
             both, heavy_both = _both_sides(light_copy, sheets=True), _both_sides(heavy_copy)
-        normal_only = not _has_colour(_glb_json(in_path))
+        gltf = _glb_json(in_path)
+        alpha = _alpha_material(gltf) if geometry is not None else None
+        normal_only = alpha is None and not _has_colour(gltf)
         own = not height and _blender_bakes(_glb_json(heavy_both), normal_only) is None
         settings = {"size": size, "shift": shift, "tangents": str(TOOLS_NODE / "tangents.mjs"), "normalOnly": normal_only,
                     **({"normalSuper": 1} if quick else {"backs": True}), **({"fill": True} if fill else {}),
                     **({"height": True} if height else {}), **({"far": far} if far and not quick else {}), **({"unwrapOnly": True} if own else {})}
         if geometry is not None:
             settings["staticGeometry"] = True
+            settings["rgba"] = alpha is not None
         if not quick:  # the search's looks are judged without it (game_look draws no occlusion), so they skip it
-            gltf = _glb_json(in_path)
             morphs = any(p.get("targets") for m in gltf.get("meshes", []) for p in m.get("primitives", []))
             settings["ao"] = AO_FAR_MORPHS if morphs and not gltf.get("skins") else AO_FAR
             if gltf.get("skins"):  # a mesh's skin, by the mesh's index: the bake's copy has lost its nodes' skins
@@ -1585,11 +1598,17 @@ def _bake(in_path: Path, out_path: Path, shift: list[float], size: int, high: Pa
         if geometry is not None:
             # game.mjs drops the old material with its UVs. Keep emission separate from albedo.
             source = gltf["materials"][gltf["meshes"][0]["primitives"][0]["material"]]
+            options = dict(doubleSided=source.get("doubleSided", False))
             if "emissiveTexture" in source and any(source.get("emissiveFactor", [])):
                 if not info.get("rawEmission"):
                     raise RuntimeError("missing native emission pass")
-                graft_args = ["emission", json.dumps(dict(factor=source["emissiveFactor"],
-                                                          doubleSided=source.get("doubleSided", False)))]
+                options["factor"] = source["emissiveFactor"]
+                graft_args = ["emission", json.dumps(options)]
+            if alpha:
+                pbr = source.get("pbrMetallicRoughness", {})
+                options.update(alphaMode=alpha["alphaMode"], alphaCutoff=source.get("alphaCutoff", .5),
+                               baseColorFactor=pbr.get("baseColorFactor", [1, 1, 1, 1]))
+                graft_args = ["rgba", json.dumps(options)]
         monitor.stage("graft")
         grafted = subprocess.run(
             [shutil.which("node") or "node", str(TOOLS_NODE / "graft.mjs"), str(out_path), str(work), str(baked), *graft_args],
@@ -1940,7 +1959,7 @@ def _geometry_skip(path: Path, params: dict) -> str | None:
         return "bake_disabled"
     if type(budget) is not int or not 500 <= budget <= 200_000:
         return "triangle_budget"
-    if type(size) is not int or size not in (1024, 2048, 4096):
+    if type(size) is not int or size not in (512, 1024, 2048, 4096):
         return "texture_size"
     for key in ("autoBudget", "height", "maxErrorPct", "regularize", "lods", "impostor", "godot", "moving"):
         if params.get(key):
@@ -1976,11 +1995,11 @@ def _geometry_skip(path: Path, params: dict) -> str | None:
         return "no_material"
     mat = meta["materials"][prim["material"]]
     alpha = mat.get("alphaMode", "OPAQUE")
-    if alpha != "OPAQUE":
-        return "alpha_" + (alpha if alpha in ("BLEND", "MASK") else "invalid")
+    if alpha not in ("OPAQUE", "BLEND", "MASK"):
+        return "alpha_invalid"
     if "TEXCOORD_0" not in prim["attributes"]:
         return "missing_uv0"
-    if not _has_colour(meta):
+    if alpha == "OPAQUE" and not _has_colour(meta):
         return "no_colour"
     if reason := _blender_bakes(meta, False):
         # Extension names from the upload are not telemetry labels.
@@ -1992,7 +2011,7 @@ def _geometry_skip(path: Path, params: dict) -> str | None:
         if slot is not None and (not isinstance(slot, dict) or type(slot.get("index")) is not int
                                  or not 0 <= slot["index"] < len(meta.get("textures", []))):
             return "texture_index"
-    if base is None and not (glow is not None and any(mat.get("emissiveFactor", []))):
+    if alpha == "OPAQUE" and base is None and not (glow is not None and any(mat.get("emissiveFactor", []))):
         return "no_active_colour_map"
     return None
 

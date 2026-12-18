@@ -102,7 +102,7 @@ def reduce_shell(budget):
     write_mesh("qem.bin", y, g)
 
 
-def run(budget):
+def run(budget, alpha_mode="OPAQUE"):
     if not 500 <= budget <= 200_000:
         raise ValueError("invalid triangle budget")
     stage("exp040")
@@ -119,6 +119,10 @@ def run(budget):
     info = dict(item.split("=") for item in execute("route", BIN/"views.txt"))
     route = info["route"]
     info = {k: (v if k == "route" else int(v)) for k, v in info.items()}
+    # Exterior wrapping would erase enclosed objects, even with a full visibility mask.
+    if route == "B" and alpha_mode in ("BLEND", "MASK"):
+        info["detectedRoute"] = route
+        info["route"] = route = "A"
     stage("core", route=route)
     routed = time.monotonic()
     if route == "A":
@@ -162,4 +166,4 @@ def run(budget):
 
 
 if __name__ == "__main__":
-    run(int(sys.argv[1]))
+    run(int(sys.argv[1]), *sys.argv[2:])
