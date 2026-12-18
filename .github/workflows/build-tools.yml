@@ -14,6 +14,7 @@ on:
       - "studio_bridge/tools_ops.py"
       - "studio_bridge/print_remesh.py"
       - "studio_bridge/print_solid.py"
+      - "studio_bridge/print_slicer.py"
       - "studio_bridge/mesh_repair.py"
       - "studio_bridge/r2_public.py"
       - "studio_bridge/game_collision.py"

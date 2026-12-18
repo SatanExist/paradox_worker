@@ -78,13 +78,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends libembree4-4 &&
 COPY --from=baker /bake/bake.node /app/native/bake/
 COPY native/bake/test.cjs /app/native/bake/
 RUN node native/bake/test.cjs
+COPY studio_bridge/print_slicer.py /app/studio_bridge/print_slicer.py
 COPY studio_bridge/tools_ops.py /app/studio_bridge/tools_ops.py
 COPY --from=baker /visibility/seen.so /app/native/visibility/
 COPY native/visibility/test.py /app/native/visibility/
 RUN PYTHONPATH=/app python native/visibility/test.py
 
 RUN PYTHONPATH=/app python native/game_geometry/tests/gate.py && \
-    python -c "import trimesh, pymeshlab, runpod, coacd, igl, igl.copyleft.cgal, igl.embree, skimage.measure, CGAL.CGAL_Alpha_wrap_3, manifold3d, studio_bridge.print_remesh, studio_bridge.print_solid, studio_bridge.game_collision, studio_bridge.game_cover, studio_bridge.game_godot, studio_bridge.game_lod, studio_bridge.game_look, studio_bridge.game_steps, studio_bridge.game_turn; from studio_bridge.tools_ops import OPERATIONS; print('tools ok', sorted(OPERATIONS))" && \
+    python -c "import trimesh, pymeshlab, runpod, coacd, igl, igl.copyleft.cgal, igl.embree, skimage.measure, CGAL.CGAL_Alpha_wrap_3, manifold3d, studio_bridge.print_remesh, studio_bridge.print_solid, studio_bridge.print_slicer, studio_bridge.game_collision, studio_bridge.game_cover, studio_bridge.game_godot, studio_bridge.game_lod, studio_bridge.game_look, studio_bridge.game_steps, studio_bridge.game_turn; from studio_bridge.tools_ops import OPERATIONS; print('tools ok', sorted(OPERATIONS))" && \
     cd /app/tools_node && node -e "Promise.all([import('@gltf-transform/core'), import('sharp'), import('three'), import('mikktspace')]).then(([, s, t]) => console.log('gltf-transform ok, sharp', s.default.versions.sharp, 'three', t.REVISION))"
 
 ARG PARADOX_BUILD_SHA=dev
