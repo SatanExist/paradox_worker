@@ -217,11 +217,44 @@ bpy.ops.mesh.select_all(action="SELECT")
 # 60, not 45: split at 45, shallow folds came out as white slashes and wedges, on the skeleton's skull, the
 # computer's screen and the snowman's scarf; at 60 they go and hard panels stay hard. Look on 16 models: truck 5.23 ->
 # 4.75, statue 3.92 -> 3.71, computer 4.11 -> 3.99, pistol 1.08 -> 1.13, crown 26.36 -> 26.53, the rest within 0.04 (2026-11-05).
+static_geometry = UNWRAP_ONLY and PARAMS.get("staticGeometry")
+
+
+def sharp_corners(objects):
+    """Record both sides before edge_split changes vertex IDs. Triangle loops stay in order."""
+    pairs = []
+    offset = 0
+    for obj in objects:
+        mesh = bmesh.from_edit_mesh(obj.data)
+        mesh.faces.index_update()
+        borders = {}
+        for edge in mesh.edges:
+            if not (edge.select or edge.is_boundary):
+                continue
+            sides = []
+            for face in edge.link_faces:
+                corners = {v: offset + 3 * face.index + k for k, v in enumerate(face.verts)}
+                sides.append([corners[v] for v in edge.verts])
+            if edge.is_manifold:
+                pairs.append(sides)
+            elif edge.is_boundary:
+                # The input may already contain separate copies of a geometric edge.
+                a, b = (v.co[:] for v in edge.verts)
+                key = (a, b) if a < b else (b, a)
+                borders.setdefault(key, []).append(sides[0] if a < b else sides[0][::-1])
+        pairs.extend(sides for sides in borders.values() if len(sides) == 2)
+        offset += 3 * len(mesh.faces)
+    return np.asarray(pairs, dtype=np.int32).reshape(-1, 2, 2)
+
+
+sharp_pairs = None
 SHARP = float(PARAMS.get("sharp", 60))
 if SHARP:
     bpy.ops.mesh.select_mode(type="EDGE")
     bpy.ops.mesh.select_all(action="DESELECT")
     bpy.ops.mesh.edges_select_sharp(sharpness=math.radians(SHARP))
+    if static_geometry:
+        sharp_pairs = sharp_corners(low)
     bpy.ops.mesh.mark_sharp()
     bpy.ops.mesh.edge_split(type="EDGE")
     bpy.ops.mesh.select_mode(type="FACE")
@@ -353,6 +386,46 @@ def uv_gap(tri, labels, limit):
     return math.sqrt(gap2)
 
 
+def split_sharp_uv(layers, coordinates, pairs):
+    """A dangling sharp edge can still be connected around the other end of its fan."""
+    uv = np.asarray(coordinates)
+    left, right = pairs.transpose(1, 0, 2)
+    # average_islands_scale can leave copies of the same UV one float32
+    # step apart. Packing and the final V flip can round them back together.
+    joined = np.all(np.abs(uv[left] - uv[right]) <= np.finfo(np.float32).eps, axis=(1, 2))
+    if not joined.any():
+        return coordinates
+    # Cut the smaller incident triangle out of the chart. Rotate whole triangles
+    # by quarter turns around the origin so scale, orientation and float precision
+    # survive. Adjacent cuts need distinct turns, even at a chain endpoint.
+    tri = uv.reshape(-1, 3, 2)
+    a, b = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
+    area = np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+    cuts = {}
+    for i, j in pairs[joined, :, 0] // 3:
+        if i not in cuts and j not in cuts:
+            cuts[min((i, j), key=lambda face: (area[face], face))] = None
+    offset = 0
+    for obj, loops, layer in layers:
+        turns = {}
+        # In insertion order one neighbour (the other side of the cut) is
+        # still untouched, leaving at most two occupied turns per triangle.
+        for face in cuts:
+            start = 3 * face - offset
+            if not 0 <= start < len(loops):
+                continue
+            tri = loops[start:start + 3]
+            used = {turns[f] for loop in tri for f in loop.edge.link_faces if f in turns}
+            turn = next(k for k in (1, 2, 3) if k not in used)
+            turns[tri[0].face] = turn
+            for loop in tri:
+                u, v = loop[layer].uv
+                loop[layer].uv = ((-v, u), (-u, -v), (v, -u))[turn - 1]
+        offset += len(loops)
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+    return [loop[layer].uv[:] for _, loops, layer in layers for loop in loops]
+
+
 def pack_static(padding, target):
     """Keep the original unwrap and retry only a failed atlas, never a scaled result."""
     start = time.perf_counter()
@@ -376,6 +449,8 @@ def pack_static(padding, target):
         return np.abs(ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]).sum()
 
     original = coordinates()
+    if sharp_pairs is not None:
+        original = split_sharp_uv(layers, original, sharp_pairs)
     initial_area = area(np.asarray(original).reshape(-1, 3, 2))
     if not initial_area > 0:
         raise RuntimeError("empty UV atlas")
@@ -411,6 +486,12 @@ def pack_static(padding, target):
                             gapCappedPx=gap, packSec=check_at - packed_at,
                             checkSec=(packed_at - start) + (end - check_at)))
         if gap >= limit:
+            if sharp_pairs is not None:
+                exported = np.asarray(packed, dtype=np.float32)
+                exported[:, 1] = 1 - exported[:, 1]
+                left, right = sharp_pairs.transpose(1, 0, 2)
+                if np.any(np.all(exported[left] == exported[right], axis=(1, 2))):
+                    raise RuntimeError("sharp edge without a UV seam")
             return history
         # Two margins separate a pair. Compensate for the measured common scale.
         padding += (limit - gap) / (2 * scale)
@@ -418,7 +499,6 @@ def pack_static(padding, target):
     raise RuntimeError(f"unsafe UV atlas after FRACTION: {gap:.6f} px < {limit:.6f} px")
 
 
-static_geometry = UNWRAP_ONLY and PARAMS.get("staticGeometry")
 # Quarter turns only: turned any way, lettering ran across the texel grid.
 if static_geometry:
     # First ADD margin in pre-pack texels, then required clearance in final texels.
