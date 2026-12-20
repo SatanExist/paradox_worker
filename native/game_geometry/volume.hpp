@@ -2,45 +2,6 @@
 #include "core.hpp"
 
 namespace core {
-// Six times the oriented volume. Non-overlapping double expansion, low
-// terms first. Binary32 triple products fit the binary64 exponent range.
-// Requires precise floating point (no reassociation).
-struct SignedVolume {
-  vector<double> terms;
-
-  void add(double x) {
-    size_t n = 0;
-    for (double y : terms) {
-      // TwoSum retains the roundoff of each addition.
-      double s = x + y, z = s - x;
-      double residual = (x - (s - z)) + (y - z);
-      if (residual != 0)
-        terms[n++] = residual;
-      x = s;
-    }
-    terms.resize(n);
-    if (x != 0)
-      terms.push_back(x);
-  }
-
-  void product(double a, double b, double c) {
-    double ab = a * b; // exact for two binary32 inputs
-    double high = ab * c;
-    add(std::fma(ab, c, -high));
-    add(high);
-  }
-
-  void face(XYZ a, XYZ b, XYZ c, int sign) {
-    for (int i = 0; i < 3; i++) {
-      int j = (i + 1) % 3, k = (i + 2) % 3;
-      product(sign * a[i], b[j], c[k]);
-      product(-sign * a[i], b[k], c[j]);
-    }
-  }
-
-  bool positive() const { return !terms.empty() && terms.back() > 0; }
-};
-
 // Projection changes positions only, so the component partition is fixed.
 class VolumeGuard {
   vector<Id> owner;

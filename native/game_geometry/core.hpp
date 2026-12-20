@@ -157,6 +157,45 @@ struct Key {
     return cost < b.cost || (cost == b.cost && corner < b.corner);
   }
 };
+// Six times the oriented volume. Non-overlapping double expansion, low
+// terms first. Binary32 triple products fit the binary64 exponent range.
+// Requires precise floating point (no reassociation).
+struct SignedVolume {
+  vector<double> terms;
+
+  void add(double x) {
+    size_t n = 0;
+    for (double y : terms) {
+      // TwoSum retains the roundoff of each addition.
+      double s = x + y, z = s - x;
+      double residual = (x - (s - z)) + (y - z);
+      if (residual != 0)
+        terms[n++] = residual;
+      x = s;
+    }
+    terms.resize(n);
+    if (x != 0)
+      terms.push_back(x);
+  }
+
+  void product(double a, double b, double c) {
+    double ab = a * b; // exact for two binary32 inputs
+    double high = ab * c;
+    add(std::fma(ab, c, -high));
+    add(high);
+  }
+
+  void face(XYZ a, XYZ b, XYZ c, int sign) {
+    for (int i = 0; i < 3; i++) {
+      int j = (i + 1) % 3, k = (i + 2) % 3;
+      product(sign * a[i], b[j], c[k]);
+      product(-sign * a[i], b[k], c[j]);
+    }
+  }
+
+  bool positive() const { return !terms.empty() && terms.back() > 0; }
+};
+
 struct Edit {
   Id id;
   Face ids;
@@ -194,6 +233,7 @@ struct Edit {
 struct Trial {
   vector<Id> star, neighbors, common;
   vector<Edit> edits;
+  SignedVolume volumeChange;
   Id blocker = none;
   long long linkReject = 0, turnReject = 0, hitReject = 0, queries = 0, tests = 0;
 };
@@ -386,6 +426,79 @@ struct Mesh : Trial {
       if (d)
         if (!(degrees[edge] += d))
           degrees.erase(edge);
+  }
+  // A collapse preserves component membership. Keep the labels in the
+  // original index space across tail compaction, before welding seam copies.
+  vector<Id> component;
+  vector<SignedVolume> volumes;
+  map<Id, SignedVolume> seamVolumes;
+  void initVolumes() {
+    component.assign(x.size(), none);
+    vector<Id> stack;
+    constexpr Id open = none - 1;
+    for (Id seed = 0; seed < x.size(); ++seed) {
+      if (component[seed] != none || head[seed] == none) continue;
+      Id id = Id(volumes.size());
+      bool closed = true;
+      component[seed] = id;
+      stack.assign(1, seed);
+      for (size_t j = 0; j < stack.size(); ++j) {
+        Id a = stack[j];
+        closed &= !boundary[a];
+        for (Id c = head[a]; c != none; c = next[c]) {
+          Id b = vertex(c, 1);
+          if (component[b] == none) {
+            component[b] = id;
+            stack.push_back(b);
+          }
+        }
+      }
+      if (closed) volumes.emplace_back();
+      else for (Id a : stack) component[a] = open;
+    }
+    for (Id &id : component)
+      if (id == open) id = none;
+    for (Face h : f) {
+      Id id = component[h[0]];
+      if (id != none) volumes[id].face(x[h[0]], x[h[1]], x[h[2]], 1);
+    }
+  }
+  Id shell(Id v) const { return component[sourceVertex(v)]; }
+  static bool sameSign(const SignedVolume &a, const SignedVolume &b) {
+    return !a.terms.empty() && !b.terms.empty() && a.positive() == b.positive();
+  }
+  // Old star includes the disappearing faces. The edited triangles already
+  // contain the rounded binary32 positions that replaceFan will store.
+  template<class Target> void volumeDelta(const Trial &w, Target target) const {
+    for (Id i : w.star) {
+      Face h = f[i];
+      if (auto *s = target(h[0])) s->face(x[h[0]], x[h[1]], x[h[2]], -1);
+    }
+    for (auto &r : w.edits)
+      if (auto *s = target(r.ids[0]))
+        s->face(pack(r.t.p[0]), pack(r.t.p[1]), pack(r.t.p[2]), 1);
+  }
+  bool reserveVolume(Id a, const Trial &w) {
+    Id id = shell(a);
+    if (id == none) return true;
+    auto &sum = volumes[id];
+    auto candidate = sum;
+    for (double d : w.volumeChange.terms) candidate.add(d);
+    if (!sameSign(sum, candidate)) return false;
+    sum = std::move(candidate);
+    return true;
+  }
+  // Synchronized seam moves can affect multiple closed components.
+  bool reserveSeamVolumes() {
+    seamVolumes.clear();
+    volumeDelta(*this, [&](Id v) -> SignedVolume * {
+      Id id = shell(v);
+      return id == none ? nullptr : &seamVolumes.try_emplace(id, volumes[id]).first->second;
+    });
+    for (auto &[id, sum] : seamVolumes)
+      if (!sameSign(volumes[id], sum)) return false;
+    for (auto &[id, sum] : seamVolumes) volumes[id] = std::move(sum);
+    return true;
   }
   vector<Edge> partners;
   // One bijection across all copies, no junctions, no independent
@@ -843,6 +956,7 @@ struct Mesh : Trial {
           }
         }
     }
+    initVolumes();
     changed.resize(n);
     indexFaces();
     if (deferQueue)
@@ -957,7 +1071,10 @@ struct Mesh : Trial {
     return w.blocker != none;
   }
   bool valid(Id a, Id b, XYZ p) {
-    return valid(a, b, p, *this);
+    if (!valid(a, b, p, *this)) return false;
+    if (b == none) return true; // Projection has its own VolumeGuard.
+    // Serial collapse callers commit immediately on success.
+    return batch ? reserveSeamVolumes() : reserveVolume(a, *this);
   }
   bool valid(Id a, Id b, XYZ p, Trial &w) const {
     w.blocker = none;
@@ -994,6 +1111,10 @@ struct Mesh : Trial {
     if (search(a, b, limit, w) || limit < w.edits.size()) {
       ++w.hitReject;
       return false;
+    }
+    if (b != none && !batch && shell(a) != none) {
+      w.volumeChange.terms.clear();
+      volumeDelta(w, [&](Id) { return &w.volumeChange; });
     }
     return true;
   }
@@ -1276,6 +1397,12 @@ struct Mesh : Trial {
           if (trials[i].ok)
             blocked[i] = conflicts.blocked(trials[i]);
       });
+      // Disjoint fans can still shrink the same shell. Reserve only the
+      // winners, in stable proposal order, before releasing the workers.
+      for (Id i = 0; i < size; ++i) {
+        auto &p = trials[i];
+        if (p.ok && !blocked[i] && !reserveVolume(p.a, p)) p.ok = false;
+      }
       // No more reads of the snapshot. All writes are disjoint except for
       // the flags of leaves that contain faces from multiple proposals.
       team.run(size, 32, [&](Id first, Id last) {
